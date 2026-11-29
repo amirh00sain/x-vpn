@@ -137,14 +137,15 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+          targets: aarch64-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-binstall
       - run: cargo binstall dioxus-cli --version $DX_VERSION --no-confirm
       - name: One APK per ABI
         run: |
           mkdir -p abi
-          for t in aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android; do
+          # 64-bit only: manganis (dioxus 0.7.x) has compile_error!("Only 64-bit Android targets are supported")
+          for t in aarch64-linux-android x86_64-linux-android; do
             dx bundle --platform android --release --package-types apk --target $t \
               --no-default-features --features mobile
             cp "$(find target/dx -name '*.apk' -newer Cargo.toml | head -n1)" "abi/$t.apk"
@@ -152,7 +153,7 @@ jobs:
           done
       - name: Fetch Tor Expert Bundles for Android (tor + transports run from nativeLibraryDir)
         run: |
-          for a in aarch64 armv7 x86 x86_64; do
+          for a in aarch64 x86_64; do
             mkdir -p tor-android/$a
             curl -fL -o tor-android/$a.tar.gz \
               "https://dist.torproject.org/torbrowser/$TOR_BUNDLE/tor-expert-bundle-android-$a-$TOR_BUNDLE.tar.gz"
@@ -163,7 +164,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import zipfile, glob, os
-          order = ["aarch64-linux-android","armv7-linux-androideabi","x86_64-linux-android","i686-linux-android"]
+          order = ["aarch64-linux-android","x86_64-linux-android"]
           srcs = [zipfile.ZipFile(f"abi/{t}.apk") for t in order]
           out = zipfile.ZipFile("abi/universal-unsigned.apk", "w", zipfile.ZIP_DEFLATED)
           seen = set()
@@ -174,8 +175,7 @@ jobs:
                   seen.add(i.filename); out.writestr(i, z.read(i))
           # Tor + pluggable transports as lib/<abi>/lib*.so: the only place Android 10+ lets an app exec from.
           # pt_config.json rides along as libptconfig.so (read as plain JSON for the built-in bridges).
-          abis = {"aarch64-linux-android": ("arm64-v8a", "aarch64"), "armv7-linux-androideabi": ("armeabi-v7a", "armv7"),
-                  "x86_64-linux-android": ("x86_64", "x86_64"), "i686-linux-android": ("x86", "x86")}
+          abis = {"aarch64-linux-android": ("arm64-v8a", "aarch64"), "x86_64-linux-android": ("x86_64", "x86_64")}
           extra = {"tor/libTor.so": "libTor.so", "tor/pluggable_transports/lyrebird": "libLyrebird.so",
                    "tor/pluggable_transports/snowflake-client": "libSnowflake.so",
                    "tor/pluggable_transports/webtunnel-client": "libWebtunnel.so",
