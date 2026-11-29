@@ -58,6 +58,7 @@ jobs:
         run: command -v dx && dx --version | grep -q "$DX_VERSION" || cargo install dioxus-cli --version $DX_VERSION --locked
       - name: Fetch Tor Expert Bundle (embedded into the AppImage)
         run: |
+          mkdir -p sidecar
           curl -fL -o sidecar/tor-bundle.tar.gz \
             "https://dist.torproject.org/torbrowser/$TOR_BUNDLE/tor-expert-bundle-linux-x86_64-$TOR_BUNDLE.tar.gz"
           # list into a file first: `tar | head` makes tar print "write error" (harmless, but looks like a failure)
@@ -93,6 +94,7 @@ jobs:
       - run: cargo binstall dioxus-cli --version $env:DX_VERSION --no-confirm
       - name: Fetch Tor Expert Bundle (embedded into the exe)
         run: |
+          New-Item -ItemType Directory -Force -Path sidecar | Out-Null
           curl.exe -fL -o sidecar/tor-bundle.tar.gz "https://dist.torproject.org/torbrowser/$env:TOR_BUNDLE/tor-expert-bundle-windows-x86_64-$env:TOR_BUNDLE.tar.gz"
       - name: Build the TUN helper and fetch Wintun (both embedded into the exe)
         run: |
