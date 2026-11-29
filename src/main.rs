@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod engine;
 mod platform;
 
-use engine::{Prefs, Status};
+use engine::{Prefs, Release, Status};
 
 const MAIN_CSS: Asset = asset!("/assets/main.css");
 
@@ -24,6 +24,15 @@ enum Msg {
     Err(String),
 }
 
+/// In-app update: `None` = latest version (no button), `Ready` = a newer release exists (button shown),
+/// `Busy` = downloading / installing.
+#[derive(Clone, PartialEq)]
+enum Upd {
+    None,
+    Ready(Release),
+    Busy,
+}
+
 /// Shared UI state (all `Signal`s are `Copy`).
 #[derive(Clone, Copy)]
 struct Ctx {
@@ -31,6 +40,8 @@ struct Ctx {
     msg: Signal<Msg>,
     progress: Signal<String>,
     prefs: Signal<Prefs>,
+    upd: Signal<Upd>,
+    upd_note: Signal<String>,
 }
 
 /// AppImage only: the CI step "Make the AppImage distro-independent" rewrites the absolute `/usr`
@@ -75,7 +86,7 @@ static CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Connect / disconnect. While connecting, a tap cancels the attempt.
 fn toggle(ctx: Ctx) {
-    let Ctx { mut status, mut msg, mut progress, prefs } = ctx;
+    let Ctx { mut status, mut msg, mut progress, prefs, .. } = ctx;
     match status() {
         Status::Connecting => {
             CANCEL_GEN.fetch_add(1, Ordering::SeqCst);
@@ -112,6 +123,7 @@ fn toggle(ctx: Ctx) {
                     Ok(note) => {
                         msg.set(Msg::Info(note));
                         status.set(Status::On);
+                        check_update(ctx);
                     }
                     Err(e) if e == engine::CANCELLED => {}
                     Err(e) => {
@@ -122,6 +134,53 @@ fn toggle(ctx: Ctx) {
             });
         }
     }
+}
+
+/// Asks GitHub for the newest release. Shows the update button only if it is newer than this build.
+/// Runs at launch and again after a successful connect (GitHub may be unreachable until Tor is up).
+fn check_update(ctx: Ctx) {
+    let Ctx { mut upd, .. } = ctx;
+    spawn(async move {
+        if matches!(*upd.peek(), Upd::Busy) {
+            return;
+        }
+        match engine::update_check().await {
+            Ok(Some(rel)) => {
+                if !matches!(*upd.peek(), Upd::Busy) {
+                    upd.set(Upd::Ready(rel));
+                }
+            }
+            Ok(None) => {
+                if !matches!(*upd.peek(), Upd::Busy) {
+                    upd.set(Upd::None);
+                }
+            }
+            Err(_) => {}
+        }
+    });
+}
+
+/// The download button was tapped: download + install. On desktop the app restarts itself when it is done.
+fn start_update(ctx: Ctx) {
+    let Ctx { mut upd, mut msg, mut upd_note, .. } = ctx;
+    let Upd::Ready(rel) = (*upd.peek()).clone() else { return };
+    upd.set(Upd::Busy);
+    msg.set(Msg::None);
+    upd_note.set("Starting the update…".to_string());
+    spawn(async move {
+        let say = move |s: String| {
+            let mut n = upd_note;
+            n.set(s);
+        };
+        match engine::update_install(rel.clone(), &say).await {
+            Ok(note) => upd_note.set(note),
+            Err(e) => {
+                upd_note.set(String::new());
+                msg.set(Msg::Err(format!("Update failed: {e}")));
+            }
+        }
+        upd.set(Upd::Ready(rel));
+    });
 }
 
 fn save(p: Prefs) {
@@ -136,6 +195,8 @@ fn App() -> Element {
         msg: Signal::new(Msg::None),
         progress: Signal::new(String::new()),
         prefs: Signal::new(Prefs::default()),
+        upd: Signal::new(Upd::None),
+        upd_note: Signal::new(String::new()),
     });
 
     // Load saved prefs, then honour "connect on launch".
@@ -148,6 +209,7 @@ fn App() -> Element {
                 prefs.set(p);
             }
         }
+        check_update(ctx);
         if ctx.prefs.peek().auto_connect {
             toggle(ctx);
         }
@@ -160,6 +222,29 @@ fn App() -> Element {
         div { class: "{app_class}",
             div { class: "glow r" }
             div { class: "glow g" }
+            // Update button (top right): only there while a newer release exists.
+            match (ctx.upd)() {
+                Upd::None => rsx! {},
+                Upd::Ready(r) => rsx! {
+                    button { class: "upd", aria_label: "Update to version {r.version}", title: "Update to {r.version}",
+                        onclick: move |_| start_update(ctx),
+                        svg { class: "dl", view_box: "0 0 24 24",
+                            path { d: "M12 4v11" }
+                            path { d: "M7.5 11 12 15.5 16.5 11" }
+                            path { d: "M5 19.5h14" }
+                        }
+                    }
+                },
+                Upd::Busy => rsx! {
+                    button { class: "upd busy", aria_label: "Updating", disabled: true,
+                        svg { class: "dl", view_box: "0 0 24 24",
+                            path { d: "M12 4v11" }
+                            path { d: "M7.5 11 12 15.5 16.5 11" }
+                            path { d: "M5 19.5h14" }
+                        }
+                    }
+                },
+            }
             // Both screens stay mounted and are only faded (opacity/transform, composited): switching tabs
             // no longer rebuilds the DOM or replays entrance animations, which is what made it stutter.
             div { class: if tab() == 0 { "screen on" } else { "screen" }, HomeTab {} }
@@ -188,6 +273,7 @@ fn HomeTab() -> Element {
     let status = (ctx.status)();
     let msg = (ctx.msg)();
     let progress = (ctx.progress)();
+    let upd_note = (ctx.upd_note)();
 
     let orb = match status {
         Status::Off => "orb",
@@ -222,6 +308,7 @@ fn HomeTab() -> Element {
                     _ => rsx! { small { "{sub}" } },
                 }
                 if status == Status::Connecting { small { class: "hint", "Tap the button to cancel" } }
+                if !upd_note.is_empty() { small { class: "hint upn", "{upd_note}" } }
             }
         }
     }
@@ -278,6 +365,7 @@ fn SettingsTab() -> Element {
                         svg { class: "ic", view_box: "0 0 24 24", path { d: I_GH } }
                     }
                 }
+                div { class: "ver rise", style: "--d:3", "X VPN v{engine::current_version()}" }
             }
         }
     }

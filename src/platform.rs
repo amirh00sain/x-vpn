@@ -194,6 +194,56 @@ pub mod android {
         .and_then(|body| if body.is_empty() { Err("empty answer".to_string()) } else { Ok(body) })
     }
 
+    /// Downloads the update APK with the Kotlin side (`XVpn.downloadApk`); blocking. Returns the file path.
+    pub fn download_apk(url: &str, socks_port: Option<u16>) -> Result<String, String> {
+        with_env(|env, act| {
+            let cls = app_class(env, act)?;
+            let jurl = env.new_string(url)?;
+            let port = socks_port.map(|p| p as i32).unwrap_or(0);
+            let s = env
+                .call_static_method(
+                    &cls,
+                    "downloadApk",
+                    "(Landroid/content/Context;Ljava/lang/String;I)Ljava/lang/String;",
+                    &[JValue::Object(act), JValue::Object(&jurl), JValue::Int(port)],
+                )?
+                .l()?;
+            let out: String = env.get_string(&JString::from(s))?.into();
+            Ok(out)
+        })
+        .and_then(|r| match r.strip_prefix("ERR:") {
+            Some(e) => Err(e.to_string()),
+            None => Ok(r),
+        })
+    }
+
+    /// 0..=100 while `download_apk` runs.
+    pub fn download_progress() -> Result<i32, String> {
+        with_env(|env, act| {
+            let cls = app_class(env, act)?;
+            env.call_static_method(&cls, "downloadProgress", "()I", &[])?.i()
+        })
+    }
+
+    /// Hands the APK to PackageInstaller; the system then shows its own confirmation dialog.
+    pub fn install_apk(path: &str) -> Result<(), String> {
+        let err = with_env(|env, act| {
+            let cls = app_class(env, act)?;
+            let jp = env.new_string(path)?;
+            let s = env
+                .call_static_method(
+                    &cls,
+                    "installApk",
+                    "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(act), JValue::Object(&jp)],
+                )?
+                .l()?;
+            let out: String = env.get_string(&JString::from(s))?.into();
+            Ok(out)
+        })?;
+        if err.is_empty() { Ok(()) } else { Err(err) }
+    }
+
     pub fn vpn_error() -> Result<String, String> {
         with_env(|env, act| {
             let cls = app_class(env, act)?;

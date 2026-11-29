@@ -82,6 +82,23 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 .slinks a:active{transform:scale(.92)}
 .slinks a:focus-visible{outline:2px solid var(--red);outline-offset:2px}
 
+/* ---------------- Update button (top right, only while a newer release exists) ---------------- */
+.upd{position:absolute;z-index:11;top:calc(12px + env(safe-area-inset-top,0px));right:14px;width:44px;height:44px;border-radius:50%;
+  display:grid;place-items:center;color:#fff;background:rgba(255,255,255,.1);border:1px solid var(--line);
+  animation:updin .55s cubic-bezier(.3,1.4,.5,1) backwards;transition:transform .35s cubic-bezier(.3,1.5,.5,1),background-color .3s}
+.upd .dl{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+.upd::after{content:"";position:absolute;top:2px;right:2px;width:10px;height:10px;border-radius:50%;background:var(--red);box-shadow:0 0 0 2px #000}
+.upd:active{transform:scale(.9)}
+.upd:focus-visible{outline:2px solid var(--red);outline-offset:2px}
+.upd.busy{pointer-events:none;color:var(--green)}
+.upd.busy::after{display:none}
+.upd.busy::before{content:"";position:absolute;inset:-1px;border-radius:50%;border:2px solid transparent;border-top-color:var(--green);will-change:transform;animation:spin 1s linear infinite}
+.upd.busy .dl{animation:breathe 1.4s ease-in-out infinite}
+@keyframes updin{from{opacity:0;transform:scale(.6)}to{opacity:1;transform:none}}
+.st small.upn{color:var(--green);opacity:.9}
+.ver{margin:18px 16px 0;text-align:center;color:var(--mut);font-size:13px;opacity:.7}
+@media(hover:hover) and (pointer:fine){.upd:hover:not(:active){transform:scale(1.08);background:rgba(255,255,255,.16)}}
+
 /* ---------------- Dock (floating glass tab bar) ---------------- */
 .dock{position:absolute;left:0;right:0;bottom:0;z-index:10;pointer-events:none;height:0}
 .tabs{pointer-events:auto;position:absolute;left:12px;right:12px;bottom:calc(10px + env(safe-area-inset-bottom,0px));height:58px;border-radius:29px;

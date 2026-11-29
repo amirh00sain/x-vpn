@@ -1,9 +1,13 @@
 package dev.dioxus.main
 
 import android.app.Activity
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 
@@ -61,6 +65,80 @@ object XVpn {
             conn.getInputStream().bufferedReader().use { it.readText() }
         } catch (e: Exception) {
             ""
+        }
+    }
+
+    @Volatile private var dlPercent = 0
+
+    @JvmStatic fun downloadProgress(): Int = dlPercent
+
+    /**
+     * Downloads the update APK into the app's cache dir (optionally through Tor's SOCKS5 listener).
+     * Returns the file path, or "ERR:<reason>". Blocking: Rust calls it from a worker thread.
+     */
+    @JvmStatic fun downloadApk(ctx: Context, url: String, socksPort: Int): String {
+        return try {
+            dlPercent = 0
+            val u = java.net.URL(url)
+            val proxy = if (socksPort > 0) {
+                java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", socksPort))
+            } else {
+                java.net.Proxy.NO_PROXY
+            }
+            val conn = u.openConnection(proxy) as java.net.HttpURLConnection
+            conn.connectTimeout = 20000
+            conn.readTimeout = 30000
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", "x-vpn")
+            if (conn.responseCode !in 200..299) return "ERR:HTTP ${conn.responseCode}"
+            val total = conn.contentLengthLong
+            val out = java.io.File(ctx.cacheDir, "x-vpn-update.apk")
+            var got = 0L
+            conn.inputStream.use { input ->
+                out.outputStream().use { o ->
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        o.write(buf, 0, n)
+                        got += n
+                        if (total > 0) dlPercent = (got * 100 / total).toInt()
+                    }
+                }
+            }
+            if ((total > 0 && got != total) || got < 1_000_000) return "ERR:download incomplete"
+            dlPercent = 100
+            out.absolutePath
+        } catch (e: Exception) {
+            "ERR:" + (e.message ?: e.toString())
+        }
+    }
+
+    /**
+     * Streams the APK into a PackageInstaller session and commits it; InstallReceiver then opens the system
+     * confirmation dialog. Returns "" on success, else the error text.
+     */
+    @JvmStatic fun installApk(ctx: Context, path: String): String {
+        return try {
+            val installer = ctx.packageManager.packageInstaller
+            val id = installer.createSession(PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL))
+            val session = installer.openSession(id)
+            val f = java.io.File(path)
+            f.inputStream().use { input ->
+                session.openWrite("x-vpn.apk", 0, f.length()).use { o ->
+                    input.copyTo(o)
+                    session.fsync(o)
+                }
+            }
+            val i = Intent(ctx, InstallReceiver::class.java).setPackage(ctx.packageName)
+            // The system fills in the result extras, so the PendingIntent must be mutable (Android 12+).
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+            val pending = PendingIntent.getBroadcast(ctx, id, i, flags)
+            session.commit(pending.intentSender)
+            session.close()
+            ""
+        } catch (e: Exception) {
+            e.message ?: e.toString()
         }
     }
 
@@ -125,5 +203,23 @@ class VpnPermissionActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         XVpn.setPermission(resultCode == RESULT_OK)
         finish()
+    }
+}
+
+/** Receives PackageInstaller's result: opens the system "Update this app?" dialog, reports failures. */
+class InstallReceiver : BroadcastReceiver() {
+    @Suppress("DEPRECATION")
+    override fun onReceive(ctx: Context, intent: Intent) {
+        when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -1)) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                if (confirm != null) {
+                    confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ctx.startActivity(confirm)
+                }
+            }
+            PackageInstaller.STATUS_SUCCESS -> {}
+            else -> XVpn.setError(intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "install failed")
+        }
     }
 }

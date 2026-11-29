@@ -16,6 +16,7 @@ mod session;
 mod socks;
 mod store;
 mod tor;
+mod update;
 
 #[cfg(not(target_os = "android"))]
 mod moat;
@@ -38,6 +39,18 @@ mod sysproxy;
 mod tun;
 #[cfg(target_os = "android")]
 mod tun_android;
+
+pub use update::Release;
+
+/// Tor's SOCKS5 port while connected (0 = not connected): the updater goes through it when it is up.
+pub(crate) static SOCKS: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+pub(crate) fn socks() -> Option<u16> {
+    match SOCKS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        p => Some(p),
+    }
+}
 
 /// Progress callback. `Sync` because the engine runs on its own runtime (see `rt()`).
 pub(crate) type Say<'a> = &'a (dyn Fn(String) + Sync);
@@ -164,7 +177,47 @@ pub async fn disconnect() {
 }
 
 pub fn recover() {
+    update::cleanup();
     imp::recover()
+}
+
+pub fn current_version() -> &'static str {
+    update::current()
+}
+
+/// `Ok(None)`: already on the latest release.
+pub async fn update_check() -> Result<Option<Release>, String> {
+    match rt().spawn(update::check(socks())).await {
+        Ok(r) => r,
+        Err(e) => Err(format!("Internal error: {e}")),
+    }
+}
+
+/// Downloads and installs `rel`. On desktop it restarts the app (and never returns) once the new files are in
+/// place; on Android it returns after handing the APK to the system installer.
+pub async fn update_install(rel: Release, say: &dyn Fn(String)) -> Result<String, String> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let mut job = rt().spawn(async move {
+        update::install(rel, &move |s: String| {
+            let _ = tx.send(s);
+        })
+        .await
+    });
+    let mut open = true;
+    loop {
+        tokio::select! {
+            m = rx.recv(), if open => match m {
+                Some(m) => say(m),
+                None => open = false,
+            },
+            r = &mut job => {
+                return match r {
+                    Ok(res) => res,
+                    Err(e) => Err(format!("Internal error: {e}")),
+                };
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- demo (UI preview)
@@ -237,6 +290,7 @@ mod imp {
                 *TUN.lock().unwrap() = Some(h);
                 *ACTIVE.lock().unwrap() = Some(inst);
                 super::remote::spawn_refresh(port);
+                super::SOCKS.store(port, std::sync::atomic::Ordering::Relaxed);
                 Ok(format!("{note} · VPN is on"))
             }
             Err(e) => {
@@ -280,6 +334,7 @@ mod imp {
     }
 
     pub async fn disconnect() {
+        super::SOCKS.store(0, std::sync::atomic::Ordering::Relaxed);
         let t = TUN.lock().unwrap().take();
         if let Some(t) = t {
             t.stop().await; // stop forwarding before the interface goes away
@@ -344,6 +399,7 @@ mod imp {
                     *ACTIVE.lock().unwrap() = Some(inst);
                     moat::spawn_refresh(port, store.moat_cache());
                     super::remote::spawn_refresh(port);
+                super::SOCKS.store(port, std::sync::atomic::Ordering::Relaxed);
                     let ir = if prefs.bypass_ir { " · .ir bypass works in system-proxy mode only" } else { "" };
                     Ok(format!("{note} · TUN is on{ir}"))
                 }
@@ -358,6 +414,7 @@ mod imp {
                     *ACTIVE.lock().unwrap() = Some(inst);
                     moat::spawn_refresh(port, store.moat_cache());
                     super::remote::spawn_refresh(port);
+                super::SOCKS.store(port, std::sync::atomic::Ordering::Relaxed);
                     Ok(format!("{note} · {r}"))
                 }
                 Err(e) => {
@@ -369,6 +426,7 @@ mod imp {
     }
 
     pub async fn disconnect() {
+        super::SOCKS.store(0, std::sync::atomic::Ordering::Relaxed);
         sysproxy::disable(&Store::open());
         // routes/DNS first, then Tor (otherwise traffic would be sent into a dead proxy)
         let t = TUN.lock().unwrap().take();
