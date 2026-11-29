@@ -80,6 +80,8 @@ jobs:
       - name: Make the AppImage distro-independent
         run: |
           set -euxo pipefail
+          # appimagetool validates the .desktop file with desktop-file-validate
+          sudo apt-get install -y desktop-file-utils
           SRC="$(find target/dx -name '*.AppImage' | head -n1)"
           chmod +x "$SRC"
           rm -rf squashfs-root
