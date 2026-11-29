@@ -73,10 +73,42 @@ jobs:
         env:
           NO_STRIP: "true"
         run: dx bundle --platform linux --release --package-types appimage --features embed-tor,embed-helper
-      - name: Collect
+      # dx's AppImage keeps WebKitGTK's absolute Debian path (/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/...),
+      # so it crashes on Arch/Fedora/openSUSE/NixOS... ("Unable to spawn WebKitNetworkProcess").
+      # Same trick as Tauri: ship the helper processes, patch "/usr" -> "././" in libwebkit2gtk (same length),
+      # and let the app start with cwd = <AppDir>/usr (see enter_appdir() in src/main.rs).
+      - name: Make the AppImage distro-independent
         run: |
+          set -euxo pipefail
+          SRC="$(find target/dx -name '*.AppImage' | head -n1)"
+          chmod +x "$SRC"
+          rm -rf squashfs-root
+          "$SRC" --appimage-extract > /dev/null
+          APPDIR="$PWD/squashfs-root"
+
+          WK_SYS=/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1
+          WK_DST="$APPDIR/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1"
+          test -f "$WK_SYS/WebKitNetworkProcess"
+          mkdir -p "$WK_DST"
+          cp -a "$WK_SYS/." "$WK_DST/"
+          # the helpers find the bundled libwebkit2gtk & co. through their rpath
+          for f in "$WK_DST"/WebKit*Process; do
+            patchelf --set-rpath '$ORIGIN/../..:$ORIGIN/..:$ORIGIN/../../..' "$f"
+          done
+
+          # patch every bundled libwebkit2gtk (real files only, not symlinks)
+          mapfile -t LIBS < <(find "$APPDIR" -type f -name 'libwebkit2gtk-4.1.so*')
+          [ "${#LIBS[@]}" -gt 0 ] || { echo "libwebkit2gtk-4.1 is not bundled in the AppImage"; find "$APPDIR" -name '*webkit*' | head -50; exit 1; }
+          for l in "${LIBS[@]}"; do
+            echo "patching $l"
+            LC_ALL=C sed -i 's|/usr|././|g' "$l"
+          done
+
+          curl -fL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
           mkdir -p dist
-          cp "$(find target/dx -name '*.AppImage' | head -n1)" dist/XVPN-x86_64.AppImage
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool --no-appstream "$APPDIR" dist/XVPN-x86_64.AppImage
+          ls -la dist
       - uses: actions/upload-artifact@v4
         with: { name: appimage, path: dist/* }
 
