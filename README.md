@@ -13,6 +13,22 @@ Android names guessed from Tor Browser's build scripts), that `useLegacyPackagin
 generated `build.gradle.kts`, and the TUN setup/teardown on real machines. The TUN code changes routes and DNS
 as root: test it in a VM first.
 
+## What changed in this revision (still never compiled — run `cargo check` first)
+
+- **Tabs / UI**: both screens stay mounted and cross-fade; blur filters, backdrop-filter, box-shadow animations and the
+  SVG motion-blur helper (`mb.js`) are gone.
+- **Cancel**: tapping the button while "Connecting…" aborts the attempt (`engine::cancel`), kills every Tor / lyrebird it
+  started and undoes anything half-applied.
+- **Bridges, every connect**: sources (your `bridges.txt`, bridges that worked before, the downloaded list, bundle
+  built-ins) → up to 160 obfs4 bridges tested with a *real obfs4 handshake* in parallel through one lyrebird (`ptprobe.rs`)
+  → Tor started on the 3 fastest at once, first at 100 % wins (data dirs seeded with the cached consensus).
+  Plain TCP probing is only the fallback (webtunnel / vanilla). The old "ask the Tor Project, wait 6 s" step and the
+  25 s "retry last route first" step no longer delay the connect.
+- **Bridge list URL**: `remote.rs` downloads the scriptzteam obfs4 list (+ a jsDelivr mirror) in the background on every
+  connect, filters junk (private IPs, 8.8.8.8, bad certs) and caches it. Add your own https URLs to `sources.txt`.
+- **Speed**: obfs4 `iat-mode` is forced to 0 on the client, Tor padding off, more pending circuits, state saved on a
+  graceful stop, the engine runtime has 4–8 threads instead of 2 (tun2proxy runs on it).
+
 ## Modes
 
 **System proxy (desktop)** - Tor's SOCKS5 listener on 127.0.0.1 is set as the system proxy: Windows registry +

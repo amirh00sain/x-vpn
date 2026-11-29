@@ -1,4 +1,6 @@
-/* X VPN — UI tokens, blur, dock and motion ported from musicxs (web/css/style.css) */
+/* X VPN — UI tokens and dock ported from musicxs. Performance rules: animate only opacity/transform (composited),
+   no filter:blur animations, no backdrop-filter, no box-shadow animations — those repainted the whole screen
+   every frame in WebView / WebKitGTK and made tab switching stutter. */
 :root{--bg:#000;--fg:#fff;--mut:#98989f;--card:#080808;--line:#26262a;--glass:rgba(34,34,38,.72);--red:#fa2d48;--green:#30d158;--hi:#000;color-scheme:dark}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 html,body{height:100%;margin:0;background:var(--bg);overscroll-behavior:none;touch-action:pan-x pan-y}
@@ -10,45 +12,43 @@ a{color:inherit;text-decoration:none}
 
 .app{position:relative;width:100%;height:100%;overflow:hidden;background:var(--bg);
   padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
-.screen{position:absolute;inset:0;animation:fade 1s cubic-bezier(.16,.84,.24,1) backwards}
-.scroll{position:absolute;inset:0;overflow-y:auto;overflow-x:hidden;padding:68px 0 150px;scrollbar-width:none;overscroll-behavior-y:contain;
-  -webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 54px,#000 calc(100% - 120px),transparent 100%);
-  mask-image:linear-gradient(to bottom,transparent 0,#000 54px,#000 calc(100% - 120px),transparent 100%)}
+.screen{position:absolute;inset:0;opacity:0;visibility:hidden;pointer-events:none;transform:translate3d(0,8px,0);contain:layout paint;
+  transition:opacity .2s ease,transform .2s ease,visibility 0s linear .2s}
+.screen.on{opacity:1;visibility:visible;pointer-events:auto;transform:none;transition-delay:0s}
+.scroll{position:absolute;inset:0;overflow-y:auto;overflow-x:hidden;padding:68px 0 150px;scrollbar-width:none;overscroll-behavior-y:contain}
 .scroll::-webkit-scrollbar{display:none}
 .col{width:100%;max-width:520px;margin:0 auto}
 
 h1{font-size:34px;line-height:1.1;font-weight:800;margin:6px 16px 14px;letter-spacing:-.3px}
 h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 
-/* entrance: blur + rise (musicxs .rise / .screen) */
-.rise{animation:rise 1.25s cubic-bezier(.16,.84,.24,1) backwards;animation-delay:calc(var(--d,0)*90ms)}
-@keyframes rise{from{opacity:0;transform:translateY(26px) scale(.98);filter:blur(12px)}60%{filter:blur(2px)}to{opacity:1;transform:none;filter:blur(0)}}
-@keyframes fade{from{opacity:0;transform:scale(.97);filter:blur(16px)}60%{filter:blur(3px)}to{opacity:1;transform:none;filter:blur(0)}}
+/* entrance: rise + fade (plays once at start; no blur) */
+.rise{animation:rise .6s cubic-bezier(.16,.84,.24,1) backwards;animation-delay:calc(var(--d,0)*70ms)}
+@keyframes rise{from{opacity:0;transform:translate3d(0,16px,0)}to{opacity:1;transform:none}}
 .press{transition:transform .6s cubic-bezier(.3,1.4,.5,1),opacity .35s}
 .press:active{transform:scale(.95);opacity:.85;transition-duration:.12s}
 
 /* ---------------- Home ---------------- */
-.glow{position:absolute;inset:0;pointer-events:none;transition:opacity 1.2s cubic-bezier(.32,.72,0,1)}
+.glow{position:absolute;inset:0;pointer-events:none;will-change:opacity;transition:opacity .9s cubic-bezier(.32,.72,0,1)}
 .glow.r{background:radial-gradient(120% 55% at 50% -8%,rgba(250,45,72,.26),transparent 62%)}
 .glow.g{background:radial-gradient(120% 55% at 50% -8%,rgba(48,209,88,.24),transparent 62%);opacity:0}
 .app.on .glow.g{opacity:1}.app.on .glow.r{opacity:0}
 
 .home{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:30px;padding-bottom:70px}
-.orb{position:relative;width:188px;height:188px;border-radius:50%;background:var(--glass);
-  backdrop-filter:blur(24px) saturate(1.6);-webkit-backdrop-filter:blur(24px) saturate(1.6);
+.orb{position:relative;width:188px;height:188px;border-radius:50%;background:#16161a;
   border:1px solid var(--line);display:grid;place-items:center;color:var(--red);
-  transition:color .6s,border-color .6s,box-shadow .8s,transform .6s cubic-bezier(.3,1.4,.5,1)}
+  transition:color .5s,border-color .5s,box-shadow .6s,transform .45s cubic-bezier(.3,1.4,.5,1)}
 .orb .pw{width:72px;height:72px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;
   transition:transform .6s cubic-bezier(.3,1.5,.5,1)}
 .orb:hover .pw{transform:scale(1.08)}
 .orb:active{transform:scale(.95)}
 .orb::before,.orb::after{content:"";position:absolute;inset:-1px;border-radius:50%;pointer-events:none;opacity:0}
 .orb.on{color:var(--green);border-color:rgba(48,209,88,.55);box-shadow:0 0 60px rgba(48,209,88,.22)}
-.orb.on::before{opacity:1;animation:ping 2.4s cubic-bezier(.2,.8,.2,1) infinite}
-.orb.on::after{opacity:1;animation:ping 2.4s cubic-bezier(.2,.8,.2,1) 1.2s infinite}
-@keyframes ping{0%{box-shadow:0 0 0 0 rgba(48,209,88,.5)}70%,100%{box-shadow:0 0 0 38px rgba(48,209,88,0)}}
+.orb.on::before,.orb.on::after{opacity:1;border:2px solid rgba(48,209,88,.45);will-change:transform,opacity;animation:ping 2.4s cubic-bezier(.2,.8,.2,1) 3}
+.orb.on::after{animation-delay:1.2s}
+@keyframes ping{0%{transform:scale(1);opacity:.7}70%,100%{transform:scale(1.2);opacity:0}}
 .orb.busy{color:var(--fg);border-color:transparent}
-.orb.busy::before{opacity:1;border:2px solid transparent;border-top-color:var(--red);border-right-color:var(--red);inset:-2px;animation:spin 1.05s cubic-bezier(.4,0,.2,1) infinite}
+.orb.busy::before{opacity:1;border:2px solid transparent;border-top-color:var(--red);border-right-color:var(--red);inset:-2px;will-change:transform;animation:spin 1.05s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 .orb.busy .pw{animation:breathe 1.4s ease-in-out infinite}
 @keyframes breathe{50%{transform:scale(.88);opacity:.6}}
@@ -57,8 +57,9 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 .st b{display:block;font-size:24px;font-weight:700;letter-spacing:-.2px}
 .st small{display:block;margin-top:6px;color:var(--mut);font-size:15px}
 .st small.err{color:var(--red)}
-.ldot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--green);margin-right:8px;vertical-align:1px;animation:ldp 2.2s infinite}
-@keyframes ldp{0%{box-shadow:0 0 0 0 rgba(48,209,88,.55)}70%,100%{box-shadow:0 0 0 7px rgba(48,209,88,0)}}
+.st small.hint{margin-top:4px;font-size:13px;opacity:.7}
+.ldot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--green);margin-right:8px;vertical-align:1px;animation:ldp 2.2s ease-in-out 2}
+@keyframes ldp{50%{transform:scale(.7);opacity:.55}}
 
 /* ---------------- Settings ---------------- */
 .grp{margin:0 16px;background:var(--card);border:1px solid var(--line);border-radius:16px;overflow:hidden}
@@ -84,10 +85,10 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 /* ---------------- Dock (floating glass tab bar) ---------------- */
 .dock{position:absolute;left:0;right:0;bottom:0;z-index:10;pointer-events:none;height:0}
 .tabs{pointer-events:auto;position:absolute;left:12px;right:12px;bottom:calc(10px + env(safe-area-inset-bottom,0px));height:58px;border-radius:29px;
-  background:var(--glass);backdrop-filter:blur(24px) saturate(1.6);-webkit-backdrop-filter:blur(24px) saturate(1.6);
+  background:rgba(28,28,32,.96);
   border:1px solid var(--line);display:flex;overflow:hidden}
 .tabs .hl{position:absolute;top:4px;bottom:4px;left:4px;width:calc(50% - 4px);border-radius:25px;background:var(--hi);
-  transform:translateX(calc(var(--i)*100%));transition:transform .85s cubic-bezier(.32,.72,0,1)}
+  transform:translateX(calc(var(--i)*100%));will-change:transform;transition:transform .32s cubic-bezier(.32,.72,0,1)}
 .tabs button{position:relative;flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;
   font-size:10.5px;font-weight:600;color:var(--fg);transition:color .3s,transform .3s}
 .tabs button.on{color:var(--red)}

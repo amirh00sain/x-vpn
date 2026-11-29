@@ -173,6 +173,27 @@ pub mod android {
         })
     }
 
+    /// HTTPS GET done by the Kotlin side (`OperaVpn.httpGet`); `socks_port` routes it through Tor's SOCKS5
+    /// listener. Blocking: call it from `spawn_blocking`. Returns the body (an error string if it failed).
+    pub fn http_get(url: &str, socks_port: Option<u16>, timeout_ms: i32) -> Result<String, String> {
+        with_env(|env, act| {
+            let cls = app_class(env, act)?;
+            let jurl = env.new_string(url)?;
+            let port = socks_port.map(|p| p as i32).unwrap_or(0);
+            let s = env
+                .call_static_method(
+                    &cls,
+                    "httpGet",
+                    "(Ljava/lang/String;II)Ljava/lang/String;",
+                    &[JValue::Object(&jurl), JValue::Int(port), JValue::Int(timeout_ms)],
+                )?
+                .l()?;
+            let out: String = env.get_string(&JString::from(s))?.into();
+            Ok(out)
+        })
+        .and_then(|body| if body.is_empty() { Err("empty answer".to_string()) } else { Ok(body) })
+    }
+
     pub fn vpn_error() -> Result<String, String> {
         with_env(|env, act| {
             let cls = app_class(env, act)?;

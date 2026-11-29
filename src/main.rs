@@ -1,4 +1,5 @@
 use dioxus::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 mod engine;
 mod platform;
@@ -6,7 +7,6 @@ mod platform;
 use engine::{Prefs, Status};
 
 const MAIN_CSS: Asset = asset!("/assets/main.css");
-const MB_JS: Asset = asset!("/assets/mb.js");
 
 // Icons (Material "settings", Simple Icons Telegram / GitHub, musicxs "home")
 const I_HOME: &str = "M3 11.5 12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z";
@@ -70,11 +70,22 @@ fn main() {
     dioxus::launch(App);
 }
 
-/// Connect / disconnect (no-op while connecting).
+/// Bumped every time a running connect is cancelled, so the cancelled task knows to stay silent.
+static CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Connect / disconnect. While connecting, a tap cancels the attempt.
 fn toggle(ctx: Ctx) {
-    let Ctx { mut status, mut msg, progress, prefs } = ctx;
+    let Ctx { mut status, mut msg, mut progress, prefs } = ctx;
     match status() {
-        Status::Connecting => {}
+        Status::Connecting => {
+            CANCEL_GEN.fetch_add(1, Ordering::SeqCst);
+            spawn(async move {
+                progress.set("Stopping…".to_string());
+                engine::cancel().await;
+                msg.set(Msg::None);
+                status.set(Status::Off);
+            });
+        }
         Status::On => {
             spawn(async move {
                 engine::disconnect().await;
@@ -86,16 +97,23 @@ fn toggle(ctx: Ctx) {
             status.set(Status::Connecting);
             msg.set(Msg::None);
             let p = prefs();
+            let gen = CANCEL_GEN.load(Ordering::SeqCst);
             spawn(async move {
                 let say = move |s: String| {
                     let mut pr = progress;
                     pr.set(s);
                 };
-                match engine::connect(p, &say).await {
+                let res = engine::connect(p, &say).await;
+                // Cancelled meanwhile: cancel() already reset the UI, don't touch it.
+                if CANCEL_GEN.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+                match res {
                     Ok(note) => {
                         msg.set(Msg::Info(note));
                         status.set(Status::On);
                     }
+                    Err(e) if e == engine::CANCELLED => {}
                     Err(e) => {
                         msg.set(Msg::Err(e));
                         status.set(Status::Off);
@@ -135,21 +153,17 @@ fn App() -> Element {
         }
     });
 
-    // Motion blur on the sliding tab highlight (musicxs MB helper).
-    use_effect(move || {
-        let _ = tab();
-        let _ = document::eval("window.MB&&MB.watch(document.querySelector('.tabs .hl'),{k:.22,max:9});");
-    });
-
     let app_class = if (ctx.status)() == Status::On { "app on" } else { "app" };
 
     rsx! {
         document::Stylesheet { href: MAIN_CSS }
-        document::Script { src: MB_JS }
         div { class: "{app_class}",
             div { class: "glow r" }
             div { class: "glow g" }
-            if tab() == 0 { HomeTab {} } else { SettingsTab {} }
+            // Both screens stay mounted and are only faded (opacity/transform, composited): switching tabs
+            // no longer rebuilds the DOM or replays entrance animations, which is what made it stutter.
+            div { class: if tab() == 0 { "screen on" } else { "screen" }, HomeTab {} }
+            div { class: if tab() == 1 { "screen on" } else { "screen" }, SettingsTab {} }
 
             div { class: "dock",
                 div { class: "tabs", style: "--i:{tab}",
@@ -190,25 +204,24 @@ fn HomeTab() -> Element {
     };
 
     rsx! {
-        div { class: "screen",
-            div { class: "home",
-                button { class: "{orb} rise", aria_label: "Connect", onclick: move |_| toggle(ctx),
-                    svg { class: "pw", view_box: "0 0 24 24",
-                        path { d: "M12 3v9" }
-                        path { d: "M6.3 6.8a8 8 0 1 0 11.4 0" }
-                    }
+        div { class: "home",
+            button { class: "{orb} rise", aria_label: "Connect", onclick: move |_| toggle(ctx),
+                svg { class: "pw", view_box: "0 0 24 24",
+                    path { d: "M12 3v9" }
+                    path { d: "M6.3 6.8a8 8 0 1 0 11.4 0" }
                 }
-                div { class: "st rise", style: "--d:1",
-                    b {
-                        if status == Status::On { span { class: "ldot" } }
-                        "{title}"
-                    }
-                    match (&msg, status) {
-                        (Msg::Err(e), _) => rsx! { small { class: "err", "{e}" } },
-                        (Msg::Info(i), Status::On) => rsx! { small { "{i}" } },
-                        _ => rsx! { small { "{sub}" } },
-                    }
+            }
+            div { class: "st rise", style: "--d:1",
+                b {
+                    if status == Status::On { span { class: "ldot" } }
+                    "{title}"
                 }
+                match (&msg, status) {
+                    (Msg::Err(e), _) => rsx! { small { class: "err", "{e}" } },
+                    (Msg::Info(i), Status::On) => rsx! { small { "{i}" } },
+                    _ => rsx! { small { "{sub}" } },
+                }
+                if status == Status::Connecting { small { class: "hint", "Tap the button to cancel" } }
             }
         }
     }
@@ -244,27 +257,25 @@ fn SettingsTab() -> Element {
     };
 
     rsx! {
-        div { class: "screen",
-            div { class: "scroll",
-                div { class: "col",
-                    h1 { class: "rise", "Settings" }
-                    div { class: "grp rise", style: "--d:1",
-                        Row { title: "TUN mode", sub: tun_sub, on: p.tun, disabled: android,
-                            onclick: move |_| { let mut n = prefs(); n.tun = !n.tun; prefs.set(n); save(n); } }
-                        Row { title: "Bypass .ir sites", sub: "Iranian websites connect directly (system proxy mode only)", on: p.bypass_ir,
-                            onclick: move |_| { let mut n = prefs(); n.bypass_ir = !n.bypass_ir; prefs.set(n); save(n); } }
-                        Row { title: "Connect on launch", sub: "Start the VPN when the app opens", on: p.auto_connect,
-                            onclick: move |_| { let mut n = prefs(); n.auto_connect = !n.auto_connect; prefs.set(n); save(n); } }
+        div { class: "scroll",
+            div { class: "col",
+                h1 { class: "rise", "Settings" }
+                div { class: "grp rise", style: "--d:1",
+                    Row { title: "TUN mode", sub: tun_sub, on: p.tun, disabled: android,
+                        onclick: move |_| { let mut n = prefs(); n.tun = !n.tun; prefs.set(n); save(n); } }
+                    Row { title: "Bypass .ir sites", sub: "Iranian websites connect directly (system proxy mode only)", on: p.bypass_ir,
+                        onclick: move |_| { let mut n = prefs(); n.bypass_ir = !n.bypass_ir; prefs.set(n); save(n); } }
+                    Row { title: "Connect on launch", sub: "Start the VPN when the app opens", on: p.auto_connect,
+                        onclick: move |_| { let mut n = prefs(); n.auto_connect = !n.auto_connect; prefs.set(n); save(n); } }
+                }
+                div { class: "slinks rise", style: "--d:2",
+                    a { class: "tg", href: TG_URL, aria_label: "Telegram",
+                        onclick: move |e| { e.prevent_default(); platform::open_url(TG_URL); },
+                        svg { class: "ic", view_box: "0 0 24 24", path { d: I_TG } }
                     }
-                    div { class: "slinks rise", style: "--d:2",
-                        a { class: "tg", href: TG_URL, aria_label: "Telegram",
-                            onclick: move |e| { e.prevent_default(); platform::open_url(TG_URL); },
-                            svg { class: "ic", view_box: "0 0 24 24", path { d: I_TG } }
-                        }
-                        a { class: "gh", href: GH_URL, aria_label: "GitHub",
-                            onclick: move |e| { e.prevent_default(); platform::open_url(GH_URL); },
-                            svg { class: "ic", view_box: "0 0 24 24", path { d: I_GH } }
-                        }
+                    a { class: "gh", href: GH_URL, aria_label: "GitHub",
+                        onclick: move |e| { e.prevent_default(); platform::open_url(GH_URL); },
+                        svg { class: "ic", view_box: "0 0 24 24", path { d: I_GH } }
                     }
                 }
             }

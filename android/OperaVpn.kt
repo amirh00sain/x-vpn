@@ -44,6 +44,26 @@ object OperaVpn {
 
     @JvmStatic fun error(): String = lastError
 
+    /**
+     * HTTPS GET for the bridge lists (no HTTP stack in the Rust build). socksPort > 0 sends it through Tor's
+     * SOCKS5 listener. Returns "" on any failure. Must not run on the main thread (Rust calls it from a worker).
+     */
+    @JvmStatic fun httpGet(url: String, socksPort: Int, timeoutMs: Int): String {
+        return try {
+            val u = java.net.URL(url)
+            val conn = if (socksPort > 0) {
+                u.openConnection(java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", socksPort)))
+            } else {
+                u.openConnection(java.net.Proxy.NO_PROXY)
+            }
+            conn.connectTimeout = timeoutMs
+            conn.readTimeout = timeoutMs
+            conn.getInputStream().bufferedReader().use { it.readText() }
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
     internal fun setPermission(ok: Boolean) { permission = if (ok) 1 else -1 }
     internal fun setFd(p: ParcelFileDescriptor?) { pfd = p }
     internal fun setError(e: String) { lastError = e }

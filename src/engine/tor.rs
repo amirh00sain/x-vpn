@@ -4,6 +4,7 @@ use super::bridges::Bridge;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
+    sync::OnceLock,
     time::Duration,
 };
 use tokio::{
@@ -13,6 +14,65 @@ use tokio::{
     sync::watch,
     time::timeout,
 };
+
+/// Speed-oriented client options. Padding only wastes bandwidth, more pending circuits lets a busy TUN open
+/// many connections at once, and a lower "paths needed" threshold starts using circuits sooner after bootstrap.
+/// They are added only if this tor binary accepts them (`--verify-config`, checked once): a rejected option
+/// would otherwise stop tor from starting at all.
+const FAST_OPTS: &str = "ConnectionPadding 0\nCircuitPadding 0\nMaxClientCircuitsPending 128\nPathsNeededToBuildCircuits 0.25\n";
+static FAST: OnceLock<bool> = OnceLock::new();
+
+/// Idle-power options, verified separately from FAST_OPTS so that one unsupported option can't disable the
+/// other set. `DormantClientTimeout` (minimum 10 minutes): after that long without any client activity tor
+/// stops building circuits and fetching directory data until the next SOCKS request wakes it, instead of
+/// keeping the radio busy on a phone that sits in a pocket. Open streams keep it awake
+/// (`DormantTimeoutDisabledByIdleStreams` defaults to 1), so active use is unaffected.
+const LOW_POWER_OPTS: &str = "DormantClientTimeout 10 minutes\nDormantCanceledByStartup 1\n";
+static LOW_POWER: OnceLock<bool> = OnceLock::new();
+
+pub async fn probe_extras(paths: &Paths) {
+    if FAST.get().is_some() {
+        return;
+    }
+    let ok = verify_extras(paths, FAST_OPTS).await;
+    let _ = FAST.set(ok);
+    let lp = verify_extras(paths, LOW_POWER_OPTS).await;
+    let _ = LOW_POWER.set(lp);
+}
+
+async fn verify_extras(paths: &Paths, opts: &str) -> bool {
+    let id = std::process::id();
+    let tmp = std::env::temp_dir();
+    let data = tmp.join(format!("xvpn-verify-{id}"));
+    let rc = tmp.join(format!("xvpn-verify-{id}.torrc"));
+    let _ = std::fs::create_dir_all(&data);
+    if std::fs::write(&rc, format!("DataDirectory {}\n{}", data.display(), opts)).is_err() {
+        return false;
+    }
+    let mut cmd = Command::new(&paths.tor);
+    cmd.arg("--verify-config")
+        .arg("-f")
+        .arg(&rc)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        if let Some(dir) = paths.tor.parent() {
+            cmd.env("LD_LIBRARY_PATH", dir);
+        }
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let ok = match timeout(Duration::from_secs(6), cmd.status()).await {
+        Ok(Ok(st)) => st.success(),
+        _ => false,
+    };
+    let _ = std::fs::remove_file(&rc);
+    let _ = std::fs::remove_dir_all(&data);
+    ok
+}
 
 pub struct Paths {
     pub tor: PathBuf,
@@ -113,6 +173,15 @@ impl Instance {
     /// Kill and wait, so the DataDirectory lock is released before anyone reuses it.
     pub async fn stop(mut self) {
         let _ = self.child.kill().await;
+    }
+
+    /// Asks tor to exit (it then saves its state: learned circuit timeouts, guards), and kills it if it doesn't
+    /// within 1.5 s. Used on disconnect; losers of a race are simply killed with `stop()`.
+    pub async fn stop_graceful(mut self) {
+        let _ = self.ctl(vec!["SIGNAL HALT".to_string()]).await;
+        if timeout(Duration::from_millis(1500), self.child.wait()).await.is_err() {
+            let _ = self.child.kill().await;
+        }
     }
 
     /// `SIGNAL NEWNYM` over the ControlPort (cookie auth): next streams use fresh circuits.
@@ -240,6 +309,12 @@ pub fn start(paths: &Paths, data_dir: &Path, bridge: Option<&Bridge>) -> Result<
             rc.push_str(&format!("ClientTransportPlugin {} exec {}\n", b.transport, pt.display()));
         }
         rc.push_str(&format!("UseBridges 1\nBridge {}\n", b.line));
+    }
+    if FAST.get().copied().unwrap_or(false) {
+        rc.push_str(FAST_OPTS);
+    }
+    if LOW_POWER.get().copied().unwrap_or(false) {
+        rc.push_str(LOW_POWER_OPTS);
     }
     let rc_path = data_dir.with_extension("torrc");
     std::fs::write(&rc_path, rc).map_err(|e| format!("Can't write torrc ({e})"))?;

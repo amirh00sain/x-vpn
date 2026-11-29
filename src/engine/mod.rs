@@ -10,6 +10,8 @@
 
 mod bridges;
 mod bundle;
+mod ptprobe;
+mod remote;
 mod session;
 mod socks;
 mod store;
@@ -88,13 +90,21 @@ fn rt() -> &'static tokio::runtime::Runtime {
     static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            // tun2proxy forwards ALL the device's traffic on this runtime (Android), next to Tor's control
+            // connections and the bridge tests: two threads were a throughput bottleneck.
+            .worker_threads(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(4, 8))
             .thread_name("opera-engine")
             .enable_all()
             .build()
             .expect("tokio runtime")
     })
 }
+
+/// What `connect()` returns when `cancel()` stopped it; the UI must not show that as an error.
+pub const CANCELLED: &str = "Cancelled";
+
+static JOB: std::sync::Mutex<Option<tokio::task::AbortHandle>> = std::sync::Mutex::new(None);
+static CANCELLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub async fn connect(prefs: Prefs, say: &dyn Fn(String)) -> Result<String, String> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -104,6 +114,9 @@ pub async fn connect(prefs: Prefs, say: &dyn Fn(String)) -> Result<String, Strin
         })
         .await
     });
+    if let Ok(mut g) = JOB.lock() {
+        *g = Some(job.abort_handle());
+    }
     let mut open = true;
     loop {
         tokio::select! {
@@ -111,9 +124,39 @@ pub async fn connect(prefs: Prefs, say: &dyn Fn(String)) -> Result<String, Strin
                 Some(m) => say(m),
                 None => open = false,
             },
-            r = &mut job => return r.unwrap_or_else(|e| Err(format!("Internal error: {e}"))),
+            r = &mut job => {
+                if let Ok(mut g) = JOB.lock() {
+                    g.take();
+                }
+                return match r {
+                    Ok(res) => res,
+                    Err(e) if e.is_cancelled() => Err(CANCELLED.to_string()),
+                    Err(e) => Err(format!("Internal error: {e}")),
+                };
+            }
         }
     }
+}
+
+/// Stops a connect that is still running (the user tapped the button again): aborts the job, which drops
+/// every Tor / lyrebird child it started (they are `kill_on_drop`), then undoes anything half-applied.
+pub async fn cancel() {
+    use std::sync::atomic::Ordering;
+    if CANCELLING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Ok(mut g) = JOB.lock() {
+        if let Some(h) = g.take() {
+            h.abort();
+        }
+    }
+    let _ = rt()
+        .spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            imp::disconnect().await;
+        })
+        .await;
+    CANCELLING.store(false, Ordering::SeqCst);
 }
 
 pub async fn disconnect() {
@@ -193,6 +236,7 @@ mod imp {
             Ok(h) => {
                 *TUN.lock().unwrap() = Some(h);
                 *ACTIVE.lock().unwrap() = Some(inst);
+                super::remote::spawn_refresh(port);
                 Ok(format!("{note} · VPN is on"))
             }
             Err(e) => {
@@ -243,7 +287,7 @@ mod imp {
         let _ = jni_bridge::vpn_stop();
         let inst = ACTIVE.lock().unwrap().take();
         if let Some(i) = inst {
-            i.stop().await;
+            i.stop_graceful().await;
         }
     }
 
@@ -299,6 +343,7 @@ mod imp {
                     *TUN.lock().unwrap() = Some(s);
                     *ACTIVE.lock().unwrap() = Some(inst);
                     moat::spawn_refresh(port, store.moat_cache());
+                    super::remote::spawn_refresh(port);
                     let ir = if prefs.bypass_ir { " · .ir bypass works in system-proxy mode only" } else { "" };
                     Ok(format!("{note} · TUN is on{ir}"))
                 }
@@ -312,6 +357,7 @@ mod imp {
                 Ok(r) => {
                     *ACTIVE.lock().unwrap() = Some(inst);
                     moat::spawn_refresh(port, store.moat_cache());
+                    super::remote::spawn_refresh(port);
                     Ok(format!("{note} · {r}"))
                 }
                 Err(e) => {
@@ -331,7 +377,7 @@ mod imp {
         }
         let inst = ACTIVE.lock().unwrap().take();
         if let Some(i) = inst {
-            i.stop().await;
+            i.stop_graceful().await;
         }
     }
 
