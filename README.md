@@ -4,10 +4,6 @@
 
 <br><br>
 
-<img src="docs/status.svg" alt="Status" width="100%">
-
-<br><br>
-
 <img src="docs/screens.svg" alt="Interface" width="100%">
 
 <br><br>
