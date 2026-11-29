@@ -6,7 +6,9 @@ mod platform;
 
 use engine::{Prefs, Release, Status};
 
-const MAIN_CSS: Asset = asset!("/assets/main.css");
+// The stylesheet is compiled into the executable. `asset!()` would put it in an `assets/` folder next to the
+// exe, and the portable exe / AppImage copy only the binary, which left the app completely unstyled.
+const MAIN_CSS: &str = include_str!("../assets/main.css");
 
 // Icons (Material "settings", Simple Icons Telegram / GitHub, musicxs "home")
 const I_HOME: &str = "M3 11.5 12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z";
@@ -218,7 +220,7 @@ fn App() -> Element {
     let app_class = if (ctx.status)() == Status::On { "app on" } else { "app" };
 
     rsx! {
-        document::Stylesheet { href: MAIN_CSS }
+        style { dangerous_inner_html: MAIN_CSS }
         div { class: "{app_class}",
             div { class: "glow r" }
             div { class: "glow g" }
