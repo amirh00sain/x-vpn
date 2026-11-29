@@ -30,6 +30,112 @@ use tokio::time::{sleep, timeout};
 const SAMPLE: usize = 160;
 const PER_SUBNET: usize = 4;
 
+/// The fastest bridge found by the last scan, as the Scan tab shows it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ScanBest {
+    pub transport: String,
+    pub addr: String,
+    pub ms: u64,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct ScanSummary {
+    pub best: ScanBest,
+    pub tested: usize,
+    pub alive: usize,
+}
+
+fn describe(line: &str, ms: u64) -> Option<ScanBest> {
+    let b = Bridge::parse(line)?;
+    Some(ScanBest { transport: b.transport.clone(), addr: b.probe_target().unwrap_or_default(), ms })
+}
+
+pub fn saved_best(store: &Store) -> Option<ScanBest> {
+    let (ms, line) = store.load_scan().into_iter().next()?;
+    describe(&line, ms)
+}
+
+/// At most this many obfs4 bridges are handshake-tested in one scan.
+const SCAN_MAX: usize = 2000;
+
+/// Scan tab: refresh the bridge lists, test every bridge (obfs4 with a REAL handshake, webtunnel / plain bridges
+/// with a TCP connect), and save the fastest three (the fastest becomes the one Connect uses while the scanner is on).
+pub async fn scan(paths: &Paths, store: &Store, bundle_dir: Option<&Path>, say: Say<'_>) -> Result<ScanSummary, String> {
+    say("Updating bridge lists…".into());
+    let urls = remote::sources(store);
+    let _ = tokio::join!(remote::refresh(urls, None, Duration::from_secs(6)), async {
+        if let Ok(lines) = moat::fetch(None, Duration::from_secs(6)).await {
+            Store::open().save_moat(&lines);
+        }
+    });
+
+    let all = store.load_bridges(bundle_dir);
+    if all.is_empty() {
+        return Err("No bridges to scan. Add some to bridges.txt (see README)".into());
+    }
+    let (obfs, others): (Vec<Bridge>, Vec<Bridge>) = all.into_iter().partition(|b| b.transport == "obfs4");
+    let obfs: Vec<Bridge> = obfs.into_iter().take(SCAN_MAX).collect();
+    let others: Vec<Bridge> = others.into_iter().filter(|b| b.probe_target().is_some()).take(300).collect();
+    let tested = obfs.len() + others.len();
+    if tested == 0 {
+        return Err("No testable bridges (snowflake / meek can't be scanned)".into());
+    }
+    say(format!("Testing {tested} bridges…"));
+
+    let handshake = async {
+        match paths.lyrebird.as_ref() {
+            Some(l) if !obfs.is_empty() => {
+                ptprobe::scan(l, &store.root().join("ptprobe"), obfs, Duration::from_secs(75), Duration::from_secs(4), say).await
+            }
+            _ => Vec::new(),
+        }
+    };
+    let tcp = bridges::probe(others, Duration::from_secs(3));
+    let (verified, plain) = tokio::join!(handshake, tcp);
+
+    let alive = verified.len() + plain.len();
+    if !verified.is_empty() {
+        let lines: Vec<String> = verified.iter().take(30).map(|(b, _)| b.line.clone()).collect();
+        store.save_good(&lines); // the normal connect tests these first, too
+    }
+    // A finished obfs4 handshake is stronger proof than a TCP connect, so verified bridges win.
+    let pool = if verified.is_empty() { plain } else { verified };
+    if pool.is_empty() {
+        return Err(format!("None of the {tested} bridges answered. Check your internet or add fresh bridges."));
+    }
+    let top: Vec<(u64, String)> = pool.iter().take(3).map(|(b, d)| (d.as_millis() as u64, b.line.clone())).collect();
+    store.save_scan(&top);
+    let best = describe(&top[0].1, top[0].0).ok_or_else(|| "Internal error: bad bridge line".to_string())?;
+    Ok(ScanSummary { best, tested, alive })
+}
+
+/// Scanner ON: Tor goes through the bridge the last scan saved (the next two are fail-over), nothing else is searched.
+pub async fn bootstrap_pinned(paths: &Paths, store: &Store, say: Say<'_>) -> Result<(Instance, Option<Bridge>), String> {
+    let saved = store.load_scan();
+    let Some((_, first)) = saved.first() else {
+        return Err("Scanner is on, but no bridge is saved yet. Open the Scan tab and tap Scan.".into());
+    };
+    let b = Bridge::parse(first)
+        .filter(|b| b.sane())
+        .ok_or_else(|| "The saved bridge is invalid. Scan again.".to_string())?;
+    let backups: Vec<Bridge> = saved
+        .iter()
+        .skip(1)
+        .filter_map(|(_, l)| Bridge::parse(l))
+        .filter(|x| x.sane() && x.transport == b.transport && x.line != b.line)
+        .take(2)
+        .collect();
+    tor::probe_extras(paths).await;
+    say(format!("Connecting through the saved {} bridge…", b.transport));
+    match race(paths, store, "pin-", vec![(Some(b), backups)], Duration::from_secs(40), say).await {
+        Some((inst, br)) => {
+            save(store, &br);
+            Ok((inst, br))
+        }
+        None => Err("The saved bridge didn't connect. Open the Scan tab and scan again.".into()),
+    }
+}
+
 pub fn label(b: &Option<Bridge>) -> String {
     b.as_ref().map(|b| b.transport.clone()).unwrap_or_else(|| "direct".into())
 }
@@ -86,7 +192,53 @@ fn pick(all: &[Bridge], good_lines: &[String]) -> Vec<Bridge> {
     out
 }
 
+/// One Tor to start: the bridge it is built around (`None` = direct) plus backup bridges of the same
+/// transport. Tor treats them as fail-over: it bootstraps through whichever answers first and moves to
+/// another one by itself if the first dies later.
+type Cand = (Option<Bridge>, Vec<Bridge>);
+
+/// Groups of three ranked bridges: the fastest is the primary, the next two are backups.
+fn groups(ranked: &[(Bridge, Duration)]) -> Vec<Cand> {
+    ranked
+        .chunks(3)
+        .map(|c| (Some(c[0].0.clone()), c[1..].iter().map(|(b, _)| b.clone()).collect()))
+        .collect()
+}
+
+/// The route that worked last time (and two known-good backups), tried at once at the start of every connect.
+fn fast_candidate(store: &Store, restrict: bool) -> Option<Cand> {
+    let last = store.last_route()?;
+    if last == "direct" {
+        return Some((None, Vec::new()));
+    }
+    let b = Bridge::parse(&last)?;
+    if !b.sane() || b.probe_target().is_none() || (restrict && b.transport == "snowflake") {
+        return None;
+    }
+    let backups: Vec<Bridge> = if b.transport == "obfs4" {
+        store
+            .load_good()
+            .iter()
+            .filter_map(|l| Bridge::parse(l))
+            .filter(|x| x.transport == "obfs4" && x.sane() && x.line != b.line)
+            .take(2)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Some((Some(b), backups))
+}
+
+enum Done {
+    Fast(Option<(Instance, Option<Bridge>)>),
+    Full(Result<(Instance, Option<Bridge>), String>),
+}
+
 /// Returns the running Tor and the bridge it uses (`None` = direct).
+///
+/// Two searches run at the same time and the first Tor that reaches 100 % wins (the other is dropped, which
+/// kills its processes): the route of the last successful connect, and the full search below. A repeat connect
+/// therefore takes a few seconds instead of waiting for the bridge tests.
 pub async fn bootstrap(
     paths: &Paths,
     store: &Store,
@@ -96,14 +248,48 @@ pub async fn bootstrap(
 ) -> Result<(Instance, Option<Bridge>), String> {
     tor::probe_extras(paths).await;
 
-    // Stage 0: the last connect needed no bridge at all, so a direct connection is by far the fastest.
-    if store.last_route().as_deref() == Some("direct") {
-        say("Trying a direct connection…".into());
-        if let Some(won) = race(paths, store, vec![None], Duration::from_secs(20), say).await {
-            return Ok(won);
+    let fast_cand = fast_candidate(store, restrict);
+    let fast = async {
+        match fast_cand {
+            Some(c) => {
+                let limit = if c.0.is_none() { 20 } else { 25 };
+                race(paths, store, "fast-", vec![c], Duration::from_secs(limit), say).await
+            }
+            None => None,
         }
-    }
+    };
+    let full = full_search(paths, store, bundle_dir, restrict, say);
+    tokio::pin!(fast);
+    tokio::pin!(full);
 
+    let first = tokio::select! {
+        w = &mut fast => Done::Fast(w),
+        r = &mut full => Done::Full(r),
+    };
+    match first {
+        Done::Fast(Some(w)) => {
+            save(store, &w.1);
+            Ok(w)
+        }
+        Done::Fast(None) => full.await,
+        Done::Full(Ok(v)) => Ok(v),
+        Done::Full(Err(e)) => match fast.await {
+            Some(w) => {
+                save(store, &w.1);
+                Ok(w)
+            }
+            None => Err(e),
+        },
+    }
+}
+
+async fn full_search(
+    paths: &Paths,
+    store: &Store,
+    bundle_dir: Option<&Path>,
+    restrict: bool,
+    say: Say<'_>,
+) -> Result<(Instance, Option<Bridge>), String> {
     // Stage 1: bridge sources. Downloads run in the background and never hold the connect up, except on a
     // first run with (almost) no bridges, where there is nothing to test yet.
     let urls = remote::sources(store);
@@ -123,7 +309,7 @@ pub async fn bootstrap(
     }
     if all.is_empty() {
         say("No bridges configured — trying Tor directly…".into());
-        return match race(paths, store, vec![None], Duration::from_secs(30), say).await {
+        return match race(paths, store, "", vec![(None, Vec::new())], Duration::from_secs(30), say).await {
             Some((i, b)) => {
                 save(store, &b);
                 Ok((i, b))
@@ -132,7 +318,8 @@ pub async fn bootstrap(
         };
     }
 
-    // Stage 2 + 3: real obfs4 handshake against a sample, then race Tor over the fastest few.
+    // Stage 2 + 3: real obfs4 handshake against a sample, then Tor over the fastest ones: two Tors at once,
+    // each with three bridges (fastest first, two as fail-over).
     if let Some(lyre) = paths.lyrebird.as_ref() {
         let cands = pick(&all, &store.load_good());
         if !cands.is_empty() {
@@ -150,14 +337,14 @@ pub async fn bootstrap(
                 let lines: Vec<String> = ranked.iter().map(|(b, _)| b.line.clone()).collect();
                 store.save_good(&lines);
                 say(format!("{} bridge(s) answered, fastest {} ms", ranked.len(), ranked[0].1.as_millis()));
+                let gs = groups(&ranked);
                 for round in 0..3 {
-                    let batch: Vec<Option<Bridge>> =
-                        ranked.iter().skip(round * 3).take(3).map(|(b, _)| Some(b.clone())).collect();
+                    let batch: Vec<Cand> = gs.iter().skip(round * 2).take(2).cloned().collect();
                     if batch.is_empty() {
                         break;
                     }
-                    say(format!("Connecting through the {} fastest bridge(s)…", batch.len()));
-                    if let Some((inst, b)) = race(paths, store, batch, Duration::from_secs(30), say).await {
+                    say(format!("Connecting through the {} fastest bridge group(s)…", batch.len()));
+                    if let Some((inst, b)) = race(paths, store, "", batch, Duration::from_secs(30), say).await {
                         save(store, &b);
                         return Ok((inst, b));
                     }
@@ -181,12 +368,12 @@ pub async fn bootstrap(
         }
     }
     for round in 0..3 {
-        let batch: Vec<Option<Bridge>> = by.iter().filter_map(|(_, v)| v.get(round).cloned()).map(Some).collect();
+        let batch: Vec<Cand> = by.iter().filter_map(|(_, v)| v.get(round).cloned()).map(|b| (Some(b), Vec::new())).collect();
         if batch.is_empty() {
             break;
         }
         say(format!("Racing {} transport(s), round {}…", batch.len(), round + 1));
-        if let Some((i, b)) = race(paths, store, batch, Duration::from_secs(30), say).await {
+        if let Some((i, b)) = race(paths, store, "", batch, Duration::from_secs(30), say).await {
             save(store, &b);
             return Ok((i, b));
         }
@@ -194,7 +381,7 @@ pub async fn bootstrap(
 
     // Stage 5: snowflake / meek — slower, but harder to block.
     let mut seen: Vec<String> = Vec::new();
-    let batch: Vec<Option<Bridge>> = blind
+    let batch: Vec<Cand> = blind
         .into_iter()
         .filter(|b| !(restrict && b.transport == "snowflake"))
         .filter(|b| {
@@ -205,11 +392,11 @@ pub async fn bootstrap(
                 true
             }
         })
-        .map(Some)
+        .map(|b| (Some(b), Vec::new()))
         .collect();
     if !batch.is_empty() {
         say("Trying Snowflake / Meek (slower)…".into());
-        if let Some((i, b)) = race(paths, store, batch, Duration::from_secs(60), say).await {
+        if let Some((i, b)) = race(paths, store, "", batch, Duration::from_secs(60), say).await {
             save(store, &b);
             return Ok((i, b));
         }
@@ -222,19 +409,21 @@ pub async fn bootstrap(
 
 /// Starts one Tor per candidate (each its own data dir + SOCKS port) and returns the first that reaches
 /// 100%. Every loser is killed and awaited before this returns. Data dirs are per candidate slot
-/// (`obfs4-0`, `obfs4-1`, ...) and are seeded with the newest cached consensus, so they start warm.
+/// (`<tag>obfs4-0`, ...) and are seeded with the newest cached consensus, so they start warm. `tag` keeps the
+/// two searches that run at the same time out of each other's data dirs.
 async fn race(
     paths: &Paths,
     store: &Store,
-    cands: Vec<Option<Bridge>>,
+    tag: &str,
+    cands: Vec<Cand>,
     limit: Duration,
     say: Say<'_>,
 ) -> Option<(Instance, Option<Bridge>)> {
     let mut live: Vec<(Instance, Option<Bridge>)> = Vec::new();
-    for (n, c) in cands.into_iter().enumerate() {
-        let dir = store.data_dir(&format!("{}-{}", label(&c), n));
+    for (n, (c, backups)) in cands.into_iter().enumerate() {
+        let dir = store.data_dir(&format!("{tag}{}-{}", label(&c), n));
         store.seed_cache(&dir);
-        if let Ok(i) = tor::start(paths, &dir, c.as_ref()) {
+        if let Ok(i) = tor::start(paths, &dir, c.as_ref(), &backups) {
             live.push((i, c));
         }
     }

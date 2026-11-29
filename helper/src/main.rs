@@ -1,5 +1,6 @@
 //! Runs as root / administrator. Started by the app with
-//!   x-vpn-helper --control 127.0.0.1:PORT --token HEX --socks PORT [--bypass CIDR]...
+//!   x-vpn-helper --control 127.0.0.1:PORT --token HEX --socks PORT [--killswitch] [--bypass CIDR]...
+//!   x-vpn-helper --cleanup      (removes leftovers of a killed helper)
 //!
 //! Protocol over the loopback control socket (one line each):
 //!   helper -> app: `HELLO <token>`, then `READY` | `ERR <msg>`, later `DEAD` if tun2proxy ends by itself,
@@ -10,6 +11,8 @@
 //! tun2proxy (`--setup`) creates the TUN device, adds the routes, replaces the DNS server and removes all of it
 //! again on shutdown. Every `--bypass` address keeps using the normal route: those are Tor's own bridge/guard
 //! addresses. DNS is answered by tun2proxy's virtual DNS, so names are resolved by the Tor exit.
+
+mod guard;
 
 use clap::Parser;
 use std::time::Duration;
@@ -25,15 +28,18 @@ struct Opts {
     token: String,
     socks: u16,
     bypass: Vec<String>,
+    killswitch: bool,
 }
 
 fn parse() -> Result<Opts, String> {
     let mut it = std::env::args().skip(1);
     let (mut control, mut token, mut socks, mut bypass) = (None, None, None, Vec::new());
+    let mut killswitch = false;
     while let Some(a) = it.next() {
         match a.as_str() {
             "--control" => control = it.next(),
             "--token" => token = it.next(),
+            "--killswitch" => killswitch = true,
             "--socks" => socks = it.next().and_then(|s| s.parse::<u16>().ok()),
             "--bypass" => {
                 let b = it.next().ok_or("--bypass needs a value")?;
@@ -50,10 +56,15 @@ fn parse() -> Result<Opts, String> {
     if !control.starts_with("127.0.0.1:") {
         return Err("--control must be a 127.0.0.1 address".into());
     }
-    Ok(Opts { control, token: token.ok_or("missing --token")?, socks: socks.ok_or("missing --socks")?, bypass })
+    Ok(Opts { control, token: token.ok_or("missing --token")?, socks: socks.ok_or("missing --socks")?, bypass, killswitch })
 }
 
 fn main() {
+    // `--cleanup`: remove kill-switch / IPv6 rules that a killed helper left behind, then exit.
+    if std::env::args().any(|a| a == "--cleanup") {
+        guard::cleanup();
+        std::process::exit(0);
+    }
     let o = match parse() {
         Ok(o) => o,
         Err(e) => {
@@ -94,28 +105,6 @@ async fn wait_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// Linux: IPv6 isn't tunnelled, so black-hole it while the tunnel is up instead of letting it leak.
-struct V6Block;
-
-impl V6Block {
-    fn new() -> Self {
-        #[cfg(target_os = "linux")]
-        for p in ["::/1", "8000::/1"] {
-            let _ = std::process::Command::new("ip").args(["-6", "route", "add", "blackhole", p]).status();
-        }
-        V6Block
-    }
-}
-
-impl Drop for V6Block {
-    fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
-        for p in ["::/1", "8000::/1"] {
-            let _ = std::process::Command::new("ip").args(["-6", "route", "del", "blackhole", p]).status();
-        }
-    }
-}
-
 async fn run(o: Opts) -> i32 {
     let Ok(stream) = TcpStream::connect(&o.control).await else { return 3 };
     let (r, mut w) = stream.into_split();
@@ -154,7 +143,8 @@ async fn run(o: Opts) -> i32 {
         }
     };
 
-    let _v6 = V6Block::new();
+    // IPv6 block first (Linux routes / Windows firewall); undone by Drop on a normal end.
+    let mut guard = guard::Guard::new(&o.bypass);
     let stop = CancellationToken::new();
     {
         let s = stop.clone();
@@ -180,10 +170,22 @@ async fn run(o: Opts) -> i32 {
             return 6;
         }
         Err(_) => {
+            // Tunnel and routes exist: now close the door behind it, then report READY.
+            if o.killswitch {
+                if let Err(e) = guard.arm_kill_switch("xvpn0", &o.bypass) {
+                    stop.cancel();
+                    let _ = timeout(Duration::from_secs(10), &mut job).await;
+                    let _ = w.write_all(format!("ERR kill switch: {}\n", e.replace('\n', " ")).as_bytes()).await;
+                    return 8;
+                }
+            }
             let _ = w.write_all(b"READY\n").await;
         }
     }
 
+    // A dead tun2proxy keeps the helper (and the kill switch) alive until the app says STOP, so traffic
+    // can't fall back to the plain route behind the user's back.
+    let mut dead = false;
     let mut line = String::new();
     loop {
         line.clear();
@@ -192,15 +194,18 @@ async fn run(o: Opts) -> i32 {
                 Ok(0) | Err(_) => break,
                 Ok(_) => if line.trim() == "STOP" { break },
             },
-            _ = &mut job => {
+            _ = &mut job, if !dead => {
+                dead = true;
                 let _ = w.write_all(b"DEAD\n").await;
-                return 7;
             }
             _ = stop.cancelled() => break,
         }
     }
     stop.cancel();
-    let _ = timeout(Duration::from_secs(10), &mut job).await;
+    if !dead {
+        let _ = timeout(Duration::from_secs(10), &mut job).await;
+    }
+    drop(guard); // routes/DNS are back: now lift the firewall rules and the IPv6 block
     let _ = w.write_all(b"BYE\n").await;
     0
 }

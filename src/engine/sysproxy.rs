@@ -1,12 +1,12 @@
-//! System-wide SOCKS5 proxy: Windows registry (+ WinINet refresh), GNOME gsettings, KDE kioslaverc.
+//! System-wide proxy (the gateway's HTTP port, plus its SOCKS5 port where the desktop has a field for it): Windows registry (+ WinINet refresh), GNOME gsettings, KDE kioslaverc.
 //! The previous settings are written to the marker file first and put back by `disable`, also after a
 //! crash (`recover()` calls `disable` at startup). We only ever undo our own change.
 
 use super::store::Store;
 use std::process::Command;
 
-pub fn enable(port: u16, bypass_ir: bool, store: &Store) -> Result<String, String> {
-    imp::enable(port, bypass_ir, store)
+pub fn enable(http: u16, socks: u16, bypass_ir: bool, store: &Store) -> Result<String, String> {
+    imp::enable(http, socks, bypass_ir, store)
 }
 
 pub fn disable(store: &Store) {
@@ -63,7 +63,7 @@ mod imp {
             .ok_or_else(|| "Could not update the Windows proxy settings".to_string())
     }
 
-    pub fn enable(port: u16, bypass_ir: bool, store: &Store) -> Result<String, String> {
+    pub fn enable(http: u16, _socks: u16, bypass_ir: bool, store: &Store) -> Result<String, String> {
         if !store.proxy_marker().exists() {
             let mut saved = String::new();
             for n in NAMES {
@@ -74,15 +74,22 @@ mod imp {
             }
             let _ = std::fs::write(store.proxy_marker(), saved);
         }
-        write("ProxyServer", "REG_SZ", &format!("socks=127.0.0.1:{port}"))?;
+        write("ProxyServer", "REG_SZ", &format!("127.0.0.1:{http}"))?; // plain host:port = the HTTP proxy (the Settings page shows it as the address)
         write(
             "ProxyOverride",
             "REG_SZ",
             if bypass_ir { "*.ir;localhost;127.*;<local>" } else { "localhost;127.*;<local>" },
         )?;
         write("ProxyEnable", "REG_DWORD", "1")?;
+        // Read it back: the Settings page must show exactly 127.0.0.1 + the HTTP port. A per-protocol string
+        // such as `socks=...` / `https=...` is what makes Windows show "https://socks..." in the address box.
+        let want = format!("127.0.0.1:{http}");
+        match read("ProxyServer") {
+            Some((_, d)) if d.trim() == want => {}
+            other => return Err(format!("Windows kept a different proxy address ({other:?}), expected {want}")),
+        }
         refresh();
-        Ok("System proxy is on".into())
+        Ok(format!("System proxy is on ({want})"))
     }
 
     pub fn disable(store: &Store) {
@@ -132,7 +139,7 @@ mod imp {
     }
 
     /// Returns the previous values (marker lines) when the proxy was set.
-    fn gnome_enable(port: u16, bypass_ir: bool) -> Option<String> {
+    fn gnome_enable(http: u16, socks: u16, bypass_ir: bool) -> Option<String> {
         let mut saved = String::new();
         for (s, k) in G {
             // `get` output is GVariant text, which `set` takes back verbatim
@@ -143,14 +150,13 @@ mod imp {
         } else {
             "['localhost', '127.0.0.0/8', '::1']"
         };
-        let p = port.to_string();
-        let ok = gset("org.gnome.system.proxy.socks", "host", "'127.0.0.1'")
-            && gset("org.gnome.system.proxy.socks", "port", &p)
-            // clear HTTP(S) proxies so "manual" mode doesn't send traffic somewhere else
-            && gset("org.gnome.system.proxy.http", "host", "''")
-            && gset("org.gnome.system.proxy.http", "port", "0")
-            && gset("org.gnome.system.proxy.https", "host", "''")
-            && gset("org.gnome.system.proxy.https", "port", "0")
+        let (hp, sp) = (http.to_string(), socks.to_string());
+        let ok = gset("org.gnome.system.proxy.http", "host", "'127.0.0.1'")
+            && gset("org.gnome.system.proxy.http", "port", &hp)
+            && gset("org.gnome.system.proxy.https", "host", "'127.0.0.1'")
+            && gset("org.gnome.system.proxy.https", "port", &hp)
+            && gset("org.gnome.system.proxy.socks", "host", "'127.0.0.1'")
+            && gset("org.gnome.system.proxy.socks", "port", &sp)
             && gset("org.gnome.system.proxy", "ignore-hosts", hosts)
             && gset("org.gnome.system.proxy", "mode", "'manual'");
         if ok {
@@ -171,7 +177,7 @@ mod imp {
     }
 
     // ---- KDE
-    const K: [&str; 4] = ["ProxyType", "socksProxy", "NoProxyFor", "httpProxy"];
+    const K: [&str; 5] = ["ProxyType", "socksProxy", "NoProxyFor", "httpProxy", "httpsProxy"];
 
     fn kde_tool(prefix: &str) -> Option<String> {
         ["6", "5"]
@@ -196,7 +202,7 @@ mod imp {
         );
     }
 
-    fn kde_enable(port: u16, bypass_ir: bool) -> Option<String> {
+    fn kde_enable(http: u16, socks: u16, bypass_ir: bool) -> Option<String> {
         if !std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_uppercase().contains("KDE") {
             return None;
         }
@@ -207,8 +213,9 @@ mod imp {
             saved.push_str(&format!("K\t{k}\t{v}\n"));
         }
         let no_proxy = if bypass_ir { "localhost,127.0.0.0/8,.ir" } else { "localhost,127.0.0.0/8" };
-        let ok = kwrite(&w, "socksProxy", Some(&format!("socks://127.0.0.1 {port}")))
-            && kwrite(&w, "httpProxy", Some(""))
+        let ok = kwrite(&w, "socksProxy", Some(&format!("socks://127.0.0.1 {socks}")))
+            && kwrite(&w, "httpProxy", Some(&format!("http://127.0.0.1 {http}")))
+            && kwrite(&w, "httpsProxy", Some(&format!("http://127.0.0.1 {http}")))
             && kwrite(&w, "NoProxyFor", Some(no_proxy))
             && kwrite(&w, "ProxyType", Some("1"));
         if ok {
@@ -231,17 +238,17 @@ mod imp {
         kde_notify();
     }
 
-    pub fn enable(port: u16, bypass_ir: bool, store: &Store) -> Result<String, String> {
+    pub fn enable(http: u16, socks: u16, bypass_ir: bool, store: &Store) -> Result<String, String> {
         let mut marker = String::new();
-        if let Some(s) = gnome_enable(port, bypass_ir) {
+        if let Some(s) = gnome_enable(http, socks, bypass_ir) {
             marker.push_str(&s);
         }
-        if let Some(s) = kde_enable(port, bypass_ir) {
+        if let Some(s) = kde_enable(http, socks, bypass_ir) {
             marker.push_str(&s);
         }
         if marker.is_empty() {
             // Hyprland & co.: no settings daemon we know. Say so instead of pretending traffic is routed.
-            return Ok(format!("SOCKS5 proxy on 127.0.0.1:{port} (set it in your apps, or use TUN mode)"));
+            return Ok(format!("Proxy ready: HTTP 127.0.0.1:{http} · SOCKS5 127.0.0.1:{socks} (set it in your apps, or use TUN mode)"));
         }
         let _ = std::fs::write(store.proxy_marker(), marker);
         Ok("System proxy is on".into())

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod engine;
 mod platform;
 
-use engine::{Prefs, Release, Status};
+use engine::{Kind, Prefs, Release, ScanBest, Status};
 
 // The stylesheet is compiled into the executable. `asset!()` would put it in an `assets/` folder next to the
 // exe, and the portable exe / AppImage copy only the binary, which left the app completely unstyled.
@@ -13,6 +13,7 @@ const MAIN_CSS: &str = include_str!("../assets/main.css");
 // Icons (Material "settings", Simple Icons Telegram / GitHub, musicxs "home")
 const I_HOME: &str = "M3 11.5 12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z";
 const I_GEAR: &str = "M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.488.488 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z";
+const I_SCAN: &str = "M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z";
 const I_TG: &str = "M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z";
 const I_GH: &str = "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12";
 
@@ -35,6 +36,65 @@ enum Upd {
     Busy,
 }
 
+/// Scan tab state.
+#[derive(Clone, PartialEq)]
+enum ScanUi {
+    Idle,
+    Busy(String),
+    Done(String),
+    Err(String),
+}
+
+/// Public IP shown under the connect button.
+#[derive(Clone, PartialEq)]
+enum IpUi {
+    None,
+    Loading,
+    Ok(String),
+    Fail,
+}
+
+/// Bumped for every IP lookup, so a lookup of an earlier connection can't overwrite a newer one.
+static IP_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// "1.2 MB/s" from bytes per second.
+fn rate(bps: u64) -> String {
+    let b = bps as f64;
+    if b < 1024.0 {
+        format!("{bps} B/s")
+    } else if b < 1024.0 * 1024.0 {
+        format!("{:.1} KB/s", b / 1024.0)
+    } else {
+        format!("{:.2} MB/s", b / 1024.0 / 1024.0)
+    }
+}
+
+/// Reads the public IP through the engine (a few tries: the first circuit can be slow).
+fn fetch_ip(ctx: Ctx) {
+    let Ctx { status, mut ip, .. } = ctx;
+    let gen = IP_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    ip.set(IpUi::Loading);
+    spawn(async move {
+        for _ in 0..3 {
+            let res = engine::public_ip().await;
+            if IP_GEN.load(Ordering::SeqCst) != gen || *status.peek() != Status::On {
+                return;
+            }
+            if let Ok(s) = res {
+                ip.set(IpUi::Ok(s));
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        if IP_GEN.load(Ordering::SeqCst) == gen {
+            ip.set(IpUi::Fail);
+        }
+    });
+}
+
+/// Bumped when a scan is cancelled, so the cancelled task stays silent.
+static SCAN_GEN: AtomicU64 = AtomicU64::new(0);
+
 /// Shared UI state (all `Signal`s are `Copy`).
 #[derive(Clone, Copy)]
 struct Ctx {
@@ -44,6 +104,11 @@ struct Ctx {
     prefs: Signal<Prefs>,
     upd: Signal<Upd>,
     upd_note: Signal<String>,
+    scan: Signal<ScanUi>,
+    scan_best: Signal<Option<ScanBest>>,
+    ip: Signal<IpUi>,
+    /// (upload, download) in bytes per second
+    speed: Signal<(u64, u64)>,
 }
 
 /// AppImage only: the CI step "Make the AppImage distro-independent" rewrites the absolute `/usr`
@@ -88,7 +153,11 @@ static CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Connect / disconnect. While connecting, a tap cancels the attempt.
 fn toggle(ctx: Ctx) {
-    let Ctx { mut status, mut msg, mut progress, prefs, .. } = ctx;
+    let Ctx { mut status, mut msg, mut progress, prefs, scan, .. } = ctx;
+    if status() == Status::Off && matches!(*scan.peek(), ScanUi::Busy(_)) {
+        msg.set(Msg::Err("A scan is running. Wait for it, or tap Cancel in the Scan tab.".into()));
+        return;
+    }
     match status() {
         Status::Connecting => {
             CANCEL_GEN.fetch_add(1, Ordering::SeqCst);
@@ -136,6 +205,45 @@ fn toggle(ctx: Ctx) {
             });
         }
     }
+}
+
+/// Scan tab button: starts a scan of every Tor bridge (saves the fastest), or cancels the running one.
+fn start_scan(ctx: Ctx) {
+    let Ctx { status, mut scan, mut scan_best, .. } = ctx;
+    if matches!(*scan.peek(), ScanUi::Busy(_)) {
+        SCAN_GEN.fetch_add(1, Ordering::SeqCst);
+        spawn(async move {
+            engine::scan_cancel().await;
+            scan.set(ScanUi::Idle);
+        });
+        return;
+    }
+    if *status.peek() != Status::Off {
+        scan.set(ScanUi::Err("Disconnect first: the scan has to use your normal connection.".into()));
+        return;
+    }
+    let gen = SCAN_GEN.load(Ordering::SeqCst);
+    scan.set(ScanUi::Busy("Preparing…".into()));
+    spawn(async move {
+        let say = move |s: String| {
+            if SCAN_GEN.load(Ordering::SeqCst) == gen {
+                let mut sc = scan;
+                sc.set(ScanUi::Busy(s));
+            }
+        };
+        let res = engine::scan(&say).await;
+        if SCAN_GEN.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        match res {
+            Ok(sum) => {
+                scan_best.set(Some(sum.best));
+                scan.set(ScanUi::Done(format!("{} tested · {} answered", sum.tested, sum.alive)));
+            }
+            Err(e) if e == engine::CANCELLED => scan.set(ScanUi::Idle),
+            Err(e) => scan.set(ScanUi::Err(e)),
+        }
+    });
 }
 
 /// Asks GitHub for the newest release. Shows the update button only if it is newer than this build.
@@ -199,6 +307,10 @@ fn App() -> Element {
         prefs: Signal::new(Prefs::default()),
         upd: Signal::new(Upd::None),
         upd_note: Signal::new(String::new()),
+        scan: Signal::new(ScanUi::Idle),
+        scan_best: Signal::new(None),
+        ip: Signal::new(IpUi::None),
+        speed: Signal::new((0, 0)),
     });
 
     // Load saved prefs, then honour "connect on launch".
@@ -211,13 +323,61 @@ fn App() -> Element {
                 prefs.set(p);
             }
         }
+        let mut best = ctx.scan_best;
+        best.set(engine::scan_saved());
         check_update(ctx);
         if ctx.prefs.peek().auto_connect {
             toggle(ctx);
         }
     });
 
+    // While connected, notice an engine / helper that died on its own (the kill switch keeps traffic blocked).
+    use_future(move || async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            if *ctx.status.peek() == Status::On {
+                if let Some(m) = engine::health(*ctx.prefs.peek()) {
+                    let (mut status, mut msg) = (ctx.status, ctx.msg);
+                    msg.set(Msg::Err(m));
+                    status.set(Status::Off);
+                }
+            }
+        }
+    });
+
+    // Once a second while connected: speed from the traffic meter's byte counters; the IP lookup starts when the
+    // connection comes up.
+    use_future(move || async move {
+        let mut last = (0u64, 0u64);
+        let mut was_on = false;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let on = *ctx.status.peek() == Status::On;
+            let (mut speed, mut ip) = (ctx.speed, ctx.ip);
+            if on {
+                let cur = engine::traffic();
+                if !was_on {
+                    was_on = true;
+                    last = cur;
+                    speed.set((0, 0));
+                    fetch_ip(ctx);
+                } else {
+                    speed.set((cur.0.saturating_sub(last.0), cur.1.saturating_sub(last.1)));
+                    last = cur;
+                }
+            } else if was_on {
+                was_on = false;
+                IP_GEN.fetch_add(1, Ordering::SeqCst);
+                speed.set((0, 0));
+                ip.set(IpUi::None);
+            }
+        }
+    });
+
     let app_class = if (ctx.status)() == Status::On { "app on" } else { "app" };
+    let scanner = (ctx.prefs)().scanner;
+    // Tabs are 0 Home, 1 Scan, 2 Settings; the highlight position skips Scan while it is hidden.
+    let pos = if scanner { tab() } else if tab() == 2 { 1 } else { 0 };
 
     rsx! {
         style { dangerous_inner_html: MAIN_CSS }
@@ -247,19 +407,33 @@ fn App() -> Element {
                     }
                 },
             }
+            // Proxy ports + "Share on LAN": top left of Home, only while connected.
+            if (ctx.status)() == Status::On && tab() == 0 {
+                NetButton {}
+            }
             // Both screens stay mounted and are only faded (opacity/transform, composited): switching tabs
             // no longer rebuilds the DOM or replays entrance animations, which is what made it stutter.
             div { class: if tab() == 0 { "screen on" } else { "screen" }, HomeTab {} }
-            div { class: if tab() == 1 { "screen on" } else { "screen" }, SettingsTab {} }
+            // The Scan screen and its tab only exist while "Turn on scanner" is on (Settings).
+            if scanner {
+                div { class: if tab() == 1 { "screen on" } else { "screen" }, ScanTab {} }
+            }
+            div { class: if tab() == 2 { "screen on" } else { "screen" }, SettingsTab {} }
 
             div { class: "dock",
-                div { class: "tabs", style: "--i:{tab}",
+                div { class: if scanner { "tabs t3" } else { "tabs" }, style: "--i:{pos}",
                     div { class: "hl" }
                     button { class: if tab() == 0 { "on" } else { "" }, onclick: move |_| tab.set(0),
                         svg { class: "ic", view_box: "0 0 24 24", path { d: I_HOME } }
                         "Home"
                     }
-                    button { class: if tab() == 1 { "on" } else { "" }, onclick: move |_| tab.set(1),
+                    if scanner {
+                        button { class: if tab() == 1 { "on" } else { "" }, onclick: move |_| tab.set(1),
+                            svg { class: "ic", view_box: "0 0 24 24", path { d: I_SCAN } }
+                            "Scan"
+                        }
+                    }
+                    button { class: if tab() == 2 { "on" } else { "" }, onclick: move |_| tab.set(2),
                         svg { class: "ic", view_box: "0 0 24 24", path { d: I_GEAR } }
                         "Settings"
                     }
@@ -276,6 +450,9 @@ fn HomeTab() -> Element {
     let msg = (ctx.msg)();
     let progress = (ctx.progress)();
     let upd_note = (ctx.upd_note)();
+    let ip = (ctx.ip)();
+    let (up_bps, down_bps) = (ctx.speed)();
+    let (dl, ul) = (rate(down_bps), rate(up_bps));
 
     let orb = match status {
         Status::Off => "orb",
@@ -312,6 +489,84 @@ fn HomeTab() -> Element {
                 if status == Status::Connecting { small { class: "hint", "Tap the button to cancel" } }
                 if !upd_note.is_empty() { small { class: "hint upn", "{upd_note}" } }
             }
+            // Under the button while connected: public IP, then download / upload speed.
+            if status == Status::On {
+                div { class: "stats rise", style: "--d:2",
+                    div { class: "chip ipc",
+                        svg { view_box: "0 0 24 24",
+                            circle { cx: "12", cy: "12", r: "9" }
+                            path { d: "M3 12h18" }
+                            path { d: "M12 3c2.6 2.8 3.9 5.8 3.9 9s-1.3 6.2-3.9 9c-2.6-2.8-3.9-5.8-3.9-9S9.4 5.8 12 3z" }
+                        }
+                        match &ip {
+                            IpUi::Ok(s) => rsx! { span { "{s}" } },
+                            IpUi::Fail => rsx! { span { class: "mut", "IP unavailable" } },
+                            _ => rsx! { span { class: "mut", "Getting IP…" } },
+                        }
+                    }
+                    div { class: "chip dn",
+                        svg { view_box: "0 0 24 24",
+                            path { d: "M12 4v11" }
+                            path { d: "M7.5 11 12 15.5 16.5 11" }
+                            path { d: "M5 19.5h14" }
+                        }
+                        span { "{dl}" }
+                    }
+                    div { class: "chip up",
+                        svg { view_box: "0 0 24 24",
+                            path { d: "M12 20V9" }
+                            path { d: "M7.5 13 12 8.5 16.5 13" }
+                            path { d: "M5 4.5h14" }
+                        }
+                        span { "{ul}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Scan tab: one button that tests every Tor bridge and saves the fastest one.
+#[component]
+fn ScanTab() -> Element {
+    let ctx: Ctx = use_context();
+    let scan = (ctx.scan)();
+    let best = (ctx.scan_best)();
+
+    let orb = match &scan {
+        ScanUi::Busy(_) => "orb busy",
+        ScanUi::Done(_) => "orb on",
+        _ => "orb",
+    };
+    let saved = best
+        .as_ref()
+        .map(|b| format!("{} · {} · {} ms", b.transport, b.addr, b.ms))
+        .unwrap_or_default();
+    let (title, sub, hint, is_err): (&str, String, String, bool) = match &scan {
+        ScanUi::Idle => (
+            "Bridge scanner",
+            if saved.is_empty() { "Tap to test all Tor bridges".into() } else { format!("Saved: {saved}") },
+            if saved.is_empty() { String::new() } else { "Tap to scan again".into() },
+            false,
+        ),
+        ScanUi::Busy(s) => ("Scanning…", s.clone(), "Tap the button to cancel".into(), false),
+        ScanUi::Done(stats) => ("Fastest bridge saved", saved.clone(), stats.clone(), false),
+        ScanUi::Err(e) => ("Scan failed", e.clone(), "Tap to try again".into(), true),
+    };
+
+    rsx! {
+        div { class: "home",
+            button { class: "{orb} rise", aria_label: "Scan bridges", onclick: move |_| start_scan(ctx),
+                svg { class: "pw", view_box: "0 0 24 24",
+                    circle { cx: "11", cy: "11", r: "6.5" }
+                    path { d: "M20 20l-4.4-4.4" }
+                }
+            }
+            div { class: "st rise", style: "--d:1",
+                b { "{title}" }
+                if is_err { small { class: "err", "{sub}" } } else { small { "{sub}" } }
+                if !hint.is_empty() { small { class: "hint", "{hint}" } }
+            }
         }
     }
 }
@@ -338,6 +593,7 @@ fn SettingsTab() -> Element {
     let mut prefs = ctx.prefs;
     let p = prefs();
 
+    let mut open = use_signal(|| false);
     let android = cfg!(target_os = "android");
     let tun_sub = if android {
         "Always on for Android (VpnService)"
@@ -349,15 +605,40 @@ fn SettingsTab() -> Element {
         div { class: "scroll",
             div { class: "col",
                 h1 { class: "rise", "Settings" }
-                div { class: "grp rise", style: "--d:1",
+                // Engine type: glass drop-down. The group isn't clipped, so the menu can overlap what's below.
+                div { class: if open() { "grp sel open rise" } else { "grp sel rise" }, style: "--d:1",
+                    button { class: "li", onclick: move |_| { let v = open(); open.set(!v); },
+                        div { class: "t", b { "Type" } small { "Which engine carries your traffic" } }
+                        div { class: "val", "{p.kind.name()}"
+                            svg { class: "chev", view_box: "0 0 24 24", path { d: "M6 9l6 6 6-6" } }
+                        }
+                    }
+                    if open() {
+                        div { class: "scrim", onclick: move |_| open.set(false) }
+                        div { class: "gmenu", role: "listbox",
+                            for k in Kind::ALL {
+                                button { key: "{k.name()}", class: if p.kind == k { "gopt on" } else { "gopt" }, role: "option",
+                                    onclick: move |_| { let mut n = prefs(); n.kind = k; prefs.set(n); save(n); open.set(false); },
+                                    div { class: "t", b { "{k.name()}" } small { "{k.blurb()}" } }
+                                    svg { class: "tick", view_box: "0 0 24 24", path { d: "M5 12.5l4.5 4.5L19 7.5" } }
+                                }
+                            }
+                        }
+                    }
+                }
+                div { class: "grp rise", style: "--d:2",
                     Row { title: "TUN mode", sub: tun_sub, on: p.tun, disabled: android,
                         onclick: move |_| { let mut n = prefs(); n.tun = !n.tun; prefs.set(n); save(n); } }
+                    Row { title: "Kill switch", sub: "TUN only: block all traffic if the tunnel or engine stops. Your local network stays reachable", on: p.kill_switch, disabled: android,
+                        onclick: move |_| { let mut n = prefs(); n.kill_switch = !n.kill_switch; prefs.set(n); save(n); } }
                     Row { title: "Bypass .ir sites", sub: "Iranian websites connect directly (system proxy mode only)", on: p.bypass_ir,
                         onclick: move |_| { let mut n = prefs(); n.bypass_ir = !n.bypass_ir; prefs.set(n); save(n); } }
+                    Row { title: "Turn on scanner", sub: "Adds a Scan tab that tests every Tor bridge and saves the fastest. Connect (Tor) then uses that bridge", on: p.scanner,
+                        onclick: move |_| { let mut n = prefs(); n.scanner = !n.scanner; prefs.set(n); save(n); } }
                     Row { title: "Connect on launch", sub: "Start the VPN when the app opens", on: p.auto_connect,
                         onclick: move |_| { let mut n = prefs(); n.auto_connect = !n.auto_connect; prefs.set(n); save(n); } }
                 }
-                div { class: "slinks rise", style: "--d:2",
+                div { class: "slinks rise", style: "--d:3",
                     a { class: "tg", href: TG_URL, aria_label: "Telegram",
                         onclick: move |e| { e.prevent_default(); platform::open_url(TG_URL); },
                         svg { class: "ic", view_box: "0 0 24 24", path { d: I_TG } }
@@ -367,8 +648,96 @@ fn SettingsTab() -> Element {
                         svg { class: "ic", view_box: "0 0 24 24", path { d: I_GH } }
                     }
                 }
-                div { class: "ver rise", style: "--d:3", "X VPN v{engine::current_version()}" }
+                div { class: "ver rise", style: "--d:4", "X VPN v{engine::current_version()}" }
             }
+        }
+    }
+}
+
+/// Top-left button (only while connected): opens a glass panel with the "Share on LAN" toggle and the
+/// local proxy ports (HTTP and SOCKS5). Tap a port to copy it.
+#[component]
+fn NetButton() -> Element {
+    let ctx: Ctx = use_context();
+    let mut open = use_signal(|| false);
+    let mut ver = use_signal(|| 0u32);
+    let copied = use_signal(String::new);
+    let mut prefs = ctx.prefs;
+    let mut msg = ctx.msg;
+    let _ = ver(); // re-read the ports after switching LAN sharing
+    let info = engine::proxies();
+    let lan = prefs().share_lan;
+    let host = info.as_ref().filter(|i| i.lan).and_then(|i| i.lan_ip.clone()).unwrap_or_else(|| "127.0.0.1".to_string());
+    // The engine that is connected right now (not the saved setting) and its own SOCKS5 port.
+    let kind = engine::live_kind().unwrap_or(prefs().kind);
+    let engine_port = engine::engine_port();
+
+    rsx! {
+        button { class: if open() { "netb open" } else { "netb" }, aria_label: "Proxy ports and sharing", title: "Proxy ports",
+            onclick: move |_| { let v = open(); open.set(!v); },
+            svg { class: "ic", view_box: "0 0 24 24",
+                circle { cx: "6", cy: "12", r: "2.6" }
+                circle { cx: "18", cy: "6", r: "2.6" }
+                circle { cx: "18", cy: "18", r: "2.6" }
+                path { d: "M8.3 10.8l7.4-3.6M8.3 13.2l7.4 3.6" }
+            }
+        }
+        if open() {
+            div { class: "scrim", onclick: move |_| open.set(false) }
+            div { class: "npanel",
+                button { class: "li",
+                    onclick: move |_| {
+                        let mut n = prefs();
+                        n.share_lan = !n.share_lan;
+                        prefs.set(n);
+                        save(n);
+                        spawn(async move {
+                            if let Err(e) = engine::set_share_lan(n.share_lan).await {
+                                msg.set(Msg::Err(e));
+                            }
+                            let v = ver();
+                            ver.set(v + 1);
+                        });
+                    },
+                    div { class: "t",
+                        b { "Share on LAN" }
+                        small { if lan { "Other devices on your network can use the proxy" } else { "Only this device can use the proxy" } }
+                    }
+                    div { class: if lan { "sw on" } else { "sw" }, i {} }
+                }
+                match info {
+                    Some(i) => rsx! {
+                        small { class: "nwarn", "{kind.name()} · active proxy ports" }
+                        PortRow { label: "HTTP", addr: format!("{host}:{}", i.http), copied }
+                        PortRow { label: "SOCKS5", addr: format!("{host}:{}", i.socks), copied }
+                        if let Some(p) = engine_port {
+                            PortRow { label: kind.name(), addr: format!("127.0.0.1:{p}"), copied }
+                        }
+                        if i.lan {
+                            small { class: "nwarn",
+                                if i.lan_ip.is_some() { "No password: anyone on this network can use it." } else { "No password. Couldn't detect this device's LAN address." }
+                            }
+                        }
+                    },
+                    None => rsx! { small { class: "nwarn", "Not connected" } },
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn PortRow(label: &'static str, addr: String, mut copied: Signal<String>) -> Element {
+    let a = addr.clone();
+    rsx! {
+        button { class: "pr",
+            onclick: move |_| {
+                let _ = document::eval(&format!("navigator.clipboard&&navigator.clipboard.writeText('{a}')"));
+                copied.set(a.clone());
+            },
+            span { class: "k", "{label}" }
+            span { class: "v", "{addr}" }
+            span { class: "cp", if copied() == addr { "Copied" } else { "Copy" } }
         }
     }
 }

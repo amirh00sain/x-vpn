@@ -2,16 +2,27 @@
 name = "x-vpn"
 version = "0.1.0"
 edition = "2021"
-description = "One-button Tor client (Dioxus)"
+description = "One-button Tor / Opera VPN client (Dioxus)"
 license = "MIT"
 
 [dependencies]
 dioxus = { version = "0.7", features = [] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "process", "io-util", "sync"] }
 serde_json = "1"
+# Opera engine (src/engine/opera): TLS without SNI, SurfEasy API digest auth, random ids. `ring` only, so it
+# also builds for Android without aws-lc.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.2"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 open = "5"
+if-addrs = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
 flate2 = "1"
 tar = "0.4"

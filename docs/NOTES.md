@@ -29,6 +29,35 @@ as root: test it in a VM first.
 - **Speed**: obfs4 `iat-mode` is forced to 0 on the client, Tor padding off, more pending circuits, state saved on a
   graceful stop, the engine runtime has 4–8 threads instead of 2 (tun2proxy runs on it).
 
+## TUN test fix (Tor stuck on "Testing the tunnel…")
+
+- Traffic stage: the four IP targets are tried **in parallel**, first HTTP answer wins (was one after another, 8 s
+  each, which a cold Tor circuit regularly exceeded).
+- Page stage (check page): 20 s budget; only an explicit "not Tor" answer is fatal, an unreachable page keeps the
+  tunnel (traffic + names already passed).
+- Whole self-test capped at 100 s; every stage ticks the status line once a second; details in `tun-test.log`.
+- Tor entry guards kept outside the tunnel: up to 40 instead of 8.
+- Windows system proxy: written as plain `127.0.0.1:<http>` and read back; a mismatch is reported.
+- Home, top left (connected only): the engine in use, HTTP / SOCKS5 gateway ports, the engine's own SOCKS port,
+  and the Share-on-LAN toggle.
+
+## Faster Tor / Opera, "try with Tor"
+
+- **Tor, every connect**: the route of the last successful connect (plus two known-good backup bridges) is started
+  at once, in parallel with the full bridge search; the first Tor at 100 % wins and the other is killed. Repeat
+  connects take a few seconds.
+- **Tor, fail-over**: the fastest tested bridges go into one torrc in groups of three (first = primary, two as
+  backups); Tor bootstraps through whichever answers first and switches by itself if it dies. TUN mode keeps all of
+  them outside the tunnel (`Instance::bridges`). Two groups race per round.
+- **Tor options**: `CircuitStreamTimeout 30` and `KeepalivePeriod 30` (checked with `--verify-config` like the
+  other sets, the three checks now run in parallel).
+- **Opera**: the API address search returns after the first good answer (was: wait for every resolver), up to four
+  API addresses are tried at the same time, regions are discovered in parallel, relay buffers are 64 KiB.
+- **Opera cannot find its servers** (API blocked / DNS poisoned): the page shows "Can't get Opera's servers … try
+  with Tor…", Tor is started, registration + server discovery are repeated through it, then Tor is shut down and
+  Opera connects to the servers directly (only Opera stays). If the servers can't be reached directly the connect
+  fails with a message saying so. The 4-hourly credential renewal goes out directly.
+
 ## In-app update
 
 At launch (and again after each successful connect) the app asks `api.github.com/repos/amirh00sain/x-vpn/releases/latest`

@@ -124,12 +124,29 @@ pub fn spawn_elevated(helper: &Path, args: &[String]) -> Result<Child, String> {
 
 #[cfg(windows)]
 pub fn spawn_elevated(helper: &Path, args: &[String]) -> Result<Child, String> {
+    spawn_elevated_opt(helper, args, false)
+}
+
+/// Like `spawn_elevated`, but the PowerShell process only ends when the elevated helper has.
+#[cfg(windows)]
+pub fn spawn_elevated_wait(helper: &Path, args: &[String]) -> Result<Child, String> {
+    spawn_elevated_opt(helper, args, true)
+}
+
+#[cfg(unix)]
+pub fn spawn_elevated_wait(helper: &Path, args: &[String]) -> Result<Child, String> {
+    spawn_elevated(helper, args) // pkexec only exits when the helper does
+}
+
+#[cfg(windows)]
+fn spawn_elevated_opt(helper: &Path, args: &[String], wait: bool) -> Result<Child, String> {
     if args.iter().any(|a| a.contains('\'') || a.contains(' ')) {
         return Err("internal error: bad helper argument".into());
     }
     let list = args.iter().map(|a| format!("'{a}'")).collect::<Vec<_>>().join(",");
+    let w = if wait { " -Wait" } else { "" };
     let ps = format!(
-        "Start-Process -FilePath '{}' -ArgumentList {list} -Verb RunAs -WindowStyle Hidden",
+        "Start-Process -FilePath '{}' -ArgumentList {list} -Verb RunAs -WindowStyle Hidden{w}",
         helper.display().to_string().replace('\'', "''")
     );
     let mut cmd = Command::new("powershell");
@@ -139,4 +156,41 @@ pub fn spawn_elevated(helper: &Path, args: &[String]) -> Result<Child, String> {
         .stderr(Stdio::null())
         .creation_flags(0x0800_0000);
     cmd.spawn().map_err(|e| format!("Can't start PowerShell ({e})"))
+}
+
+// ------------------------------------------------------------------------------------ kill-switch leftovers
+
+/// File the helper keeps while its kill-switch rules are (or may be) in place. Must match helper/src/guard.rs.
+fn marker() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let pd = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        pd.join("x-vpn").join("killswitch")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/var/lib/x-vpn/killswitch")
+    }
+}
+
+/// True when a previous helper left kill-switch rules behind. Linux: the rules live in the kernel and vanish
+/// at reboot, so the marker only counts if it was written during this boot. Windows: rules are persistent.
+pub fn stale_killswitch() -> bool {
+    let Ok(m) = std::fs::read_to_string(marker()) else { return false };
+    if cfg!(target_os = "linux") {
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+        return m.trim() == boot.trim();
+    }
+    true
+}
+
+/// Runs `helper --cleanup` with administrator rights: removes the kill-switch rules and the marker.
+pub async fn cleanup(helper: &Path) -> Result<(), String> {
+    let mut child = spawn_elevated_wait(helper, &["--cleanup".to_string()])?;
+    let _ = child.wait().await;
+    if stale_killswitch() {
+        Err("The old kill switch is still active (administrator permission denied?)".into())
+    } else {
+        Ok(())
+    }
 }

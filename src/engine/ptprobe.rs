@@ -181,3 +181,61 @@ pub async fn rank(
     ok.sort_by_key(|(_, d)| *d);
     ok
 }
+
+/// Full scan for the Scan tab: tests EVERY candidate (no early stop), reports progress through `say`, and returns
+/// all bridges that completed the handshake, fastest first. Stops after `hard` (whatever has answered by then counts).
+pub async fn scan(
+    lyrebird: &Path,
+    state: &Path,
+    cands: Vec<Bridge>,
+    hard: Duration,
+    per: Duration,
+    say: super::Say<'_>,
+) -> Vec<(Bridge, Duration)> {
+    let total = cands.len();
+    let mut pt = match start(lyrebird, state).await {
+        Ok(p) => p,
+        Err(_) => return Vec::new(),
+    };
+    let port = pt.port;
+    let sem = Arc::new(Semaphore::new(160));
+    let mut set: JoinSet<(Bridge, Option<Duration>)> = JoinSet::new();
+    for b in cands {
+        let sem = sem.clone();
+        set.spawn(async move {
+            let permit = sem.acquire_owned().await;
+            let d = match permit {
+                Ok(_p) => timeout(per, handshake(port, &b)).await.ok().flatten(),
+                Err(_) => None,
+            };
+            (b, d)
+        });
+    }
+    let deadline = Instant::now() + hard;
+    let mut done = 0usize;
+    let mut ok: Vec<(Bridge, Duration)> = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match timeout(left, set.join_next()).await {
+            Ok(Some(Ok((b, d)))) => {
+                done += 1;
+                if let Some(d) = d {
+                    ok.push((b, d));
+                }
+            }
+            Ok(Some(Err(_))) => done += 1,
+            Ok(None) | Err(_) => break,
+        }
+        if done % 8 == 0 || done == total {
+            say(format!("Testing bridges… {done}/{total} · {} answered", ok.len()));
+        }
+    }
+    set.abort_all();
+    drop(set);
+    let _ = pt.child.kill().await;
+    ok.sort_by_key(|(_, d)| *d);
+    ok
+}

@@ -115,6 +115,24 @@ impl Store {
         let _ = std::fs::write(self.root.join("good.txt"), out.join("\n"));
     }
 
+    /// Result of the last scan (Scan tab): up to three lines `<handshake ms>\t<bridge line>`, the fastest first.
+    pub fn save_scan(&self, top: &[(u64, String)]) {
+        let body: Vec<String> = top.iter().map(|(ms, l)| format!("{ms}\t{l}")).collect();
+        let _ = std::fs::write(self.root.join("scan_best.txt"), body.join("\n"));
+    }
+
+    pub fn load_scan(&self) -> Vec<(u64, String)> {
+        std::fs::read_to_string(self.root.join("scan_best.txt"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (ms, line) = l.split_once('\t')?;
+                Some((ms.trim().parse().ok()?, line.trim().to_string()))
+            })
+            .filter(|(_, l)| !l.is_empty())
+            .collect()
+    }
+
     /// A fresh Tor data dir would download the whole consensus (several MB, slow over a bridge). Copy the
     /// newest cached consensus from any other data dir so the new instance only has to build circuits.
     pub fn seed_cache(&self, dest: &Path) {

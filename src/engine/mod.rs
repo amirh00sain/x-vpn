@@ -1,4 +1,6 @@
-//! Tor engine. The UI only talks to `connect()` / `disconnect()` / `recover()`.
+//! Engines: Tor (with bridges) and Opera (Opera's free VPN, see opera/). The UI only talks to
+//! `connect()` / `disconnect()` / `recover()` / `health()`. Both engines end up as a SOCKS5 listener on
+//! 127.0.0.1, so system proxy and TUN work the same for either.
 //!
 //! Desktop connect: find a route to Tor (session.rs), verify it, then either
 //!   * system-proxy mode: set the system SOCKS5 proxy (sysproxy.rs), or
@@ -10,13 +12,17 @@
 
 mod bridges;
 mod bundle;
+mod meter;
+mod opera;
 mod ptprobe;
 mod remote;
 mod session;
+mod share;
 mod socks;
 mod store;
 mod tor;
 mod update;
+mod veepn;
 
 #[cfg(not(target_os = "android"))]
 mod moat;
@@ -40,7 +46,58 @@ mod tun;
 #[cfg(target_os = "android")]
 mod tun_android;
 
+pub use session::{ScanBest, ScanSummary};
 pub use update::Release;
+
+/// Total bytes `(uploaded, downloaded)` through the tunnel since the connection started (the UI turns the
+/// difference between two readings into a speed).
+pub fn traffic() -> (u64, u64) {
+    meter::totals()
+}
+
+/// Public IP address as seen from outside, read through the engine (so it is the exit / server address).
+#[cfg(not(feature = "demo"))]
+pub async fn public_ip() -> Result<String, String> {
+    let Some(port) = socks() else { return Err("Not connected".into()) };
+    match rt().spawn(ip_lookup(port)).await {
+        Ok(r) => r,
+        Err(e) => Err(format!("Internal error: {e}")),
+    }
+}
+
+#[cfg(feature = "demo")]
+pub async fn public_ip() -> Result<String, String> {
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    Ok("203.0.113.42".into())
+}
+
+#[cfg(not(feature = "demo"))]
+async fn ip_lookup(port: u16) -> Result<String, String> {
+    const URLS: [&str; 3] = ["https://api.ipify.org", "https://icanhazip.com", "https://check.torproject.org/api/ip"];
+    let mut set = tokio::task::JoinSet::new();
+    for u in URLS {
+        set.spawn(async move { remote::get(u, Some(port), std::time::Duration::from_secs(20)).await });
+    }
+    while let Some(r) = set.join_next().await {
+        if let Ok(Ok(text)) = r {
+            if let Some(ip) = parse_ip(&text) {
+                set.abort_all();
+                return Ok(ip);
+            }
+        }
+    }
+    Err("Couldn't read the public IP".into())
+}
+
+/// Plain-text answer (`1.2.3.4`) or the Tor check API's JSON (`{"IsTor":true,"IP":"1.2.3.4"}`).
+fn parse_ip(t: &str) -> Option<String> {
+    let t = t.trim();
+    let cand = match t.find("\"IP\"") {
+        Some(i) => t[i + 4..].split('"').nth(1)?.to_string(),
+        None => t.lines().next()?.trim().to_string(),
+    };
+    cand.parse::<std::net::IpAddr>().ok().map(|a| a.to_string())
+}
 
 /// Tor's SOCKS5 port while connected (0 = not connected): the updater goes through it when it is up.
 pub(crate) static SOCKS: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
@@ -50,6 +107,24 @@ pub(crate) fn socks() -> Option<u16> {
         0 => None,
         p => Some(p),
     }
+}
+
+/// Which engine is connected right now (255 = none). The UI shows that engine's ports, not the saved setting
+/// (the setting can be changed while connected).
+static LIVE_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(255);
+
+pub fn live_kind() -> Option<Kind> {
+    match LIVE_KIND.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => Some(Kind::Tor),
+        1 => Some(Kind::Opera),
+        2 => Some(Kind::Veepn),
+        _ => None,
+    }
+}
+
+/// The engine's own SOCKS5 port (Tor's SocksPort / the Opera engine's listener), loopback only. `None` while off.
+pub fn engine_port() -> Option<u16> {
+    socks()
 }
 
 /// Progress callback. `Sync` because the engine runs on its own runtime (see `rt()`).
@@ -62,11 +137,63 @@ pub enum Status {
     On,
 }
 
+/// Which engine carries the traffic.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Kind {
+    #[default]
+    Tor,
+    Opera,
+    Veepn,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 3] = [Kind::Tor, Kind::Opera, Kind::Veepn];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Tor => "Tor",
+            Kind::Opera => "Opera",
+            Kind::Veepn => "VeePN",
+        }
+    }
+
+    pub fn blurb(self) -> &'static str {
+        match self {
+            Kind::Tor => "Bridges and obfs4: slower, built to beat blocking",
+            Kind::Opera => "Opera's free servers: fast, finds a server by itself",
+            Kind::Veepn => "VeePN's free network: fully automatic, picks the fastest location",
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            Kind::Tor => 0,
+            Kind::Opera => 1,
+            Kind::Veepn => 2,
+        }
+    }
+
+    fn from_code(s: &str) -> Kind {
+        match s {
+            "1" => Kind::Opera,
+            "2" => Kind::Veepn,
+            _ => Kind::Tor,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Prefs {
     pub tun: bool,
     pub bypass_ir: bool,
     pub auto_connect: bool,
+    pub kind: Kind,
+    /// TUN only: block everything that isn't going through the tunnel (or to the engine's own servers).
+    pub kill_switch: bool,
+    /// Gateway ports listen on all interfaces, so other devices on the LAN can use the proxy.
+    pub share_lan: bool,
+    /// Scan tab on: Tor connects through the bridge the last scan saved instead of searching by itself.
+    pub scanner: bool,
 }
 
 impl Default for Prefs {
@@ -75,25 +202,90 @@ impl Default for Prefs {
             tun: cfg!(target_os = "android"), // Android can only do TUN (VpnService)
             bypass_ir: true,
             auto_connect: false,
+            kind: Kind::Tor,
+            kill_switch: !cfg!(target_os = "android"),
+            share_lan: false,
+            scanner: false,
         }
     }
 }
 
 impl Prefs {
     pub fn encode(&self) -> String {
-        format!("{},{},{}", self.tun as u8, self.bypass_ir as u8, self.auto_connect as u8)
+        format!(
+            "{},{},{},{},{},{},{}",
+            self.tun as u8,
+            self.bypass_ir as u8,
+            self.auto_connect as u8,
+            self.kind.code(),
+            self.kill_switch as u8,
+            self.share_lan as u8,
+            self.scanner as u8
+        )
     }
+
+    /// Accepts the old 3-field format too (saved by earlier versions).
     pub fn decode(s: &str) -> Option<Self> {
         let v: Vec<&str> = s.trim().split(',').collect();
-        if v.len() != 3 {
+        if !matches!(v.len(), 3 | 5 | 6 | 7) {
             return None;
         }
         let b = |x: &str| x == "1";
-        let mut p = Self { tun: b(v[0]), bypass_ir: b(v[1]), auto_connect: b(v[2]) };
+        let mut p = Self { tun: b(v[0]), bypass_ir: b(v[1]), auto_connect: b(v[2]), ..Self::default() };
+        if v.len() >= 5 {
+            p.kind = Kind::from_code(v[3]);
+            p.kill_switch = b(v[4]);
+        }
+        if v.len() >= 6 {
+            p.share_lan = b(v[5]);
+        }
+        if v.len() == 7 {
+            p.scanner = b(v[6]);
+        }
         if cfg!(target_os = "android") {
             p.tun = true;
         }
         Some(p)
+    }
+}
+
+/// The running engine.
+pub(crate) enum Active {
+    Tor(tor::Instance),
+    Opera(opera::Instance),
+    Veepn(veepn::Instance),
+}
+
+impl Active {
+    fn name(&self) -> &'static str {
+        match self {
+            Active::Tor(_) => "Tor",
+            Active::Opera(_) => "The Opera engine",
+            Active::Veepn(_) => "The VeePN engine",
+        }
+    }
+
+    fn alive(&mut self) -> bool {
+        match self {
+            Active::Tor(i) => i.alive(),
+            Active::Opera(i) => i.alive(),
+            Active::Veepn(i) => i.alive(),
+        }
+    }
+
+    /// `graceful`: Tor saves its state on a normal exit (guards, circuit timeouts); a failed attempt just kills it.
+    async fn stop(self, graceful: bool) {
+        match self {
+            Active::Tor(i) => {
+                if graceful {
+                    i.stop_graceful().await
+                } else {
+                    i.stop().await
+                }
+            }
+            Active::Opera(i) => i.stop().await,
+            Active::Veepn(i) => i.stop().await,
+        }
     }
 }
 
@@ -181,6 +373,27 @@ pub fn recover() {
     imp::recover()
 }
 
+pub use share::Info as Proxies;
+
+/// Local proxy ports while connected (`None` otherwise): HTTP, SOCKS5, and whether they are shared on the LAN.
+pub fn proxies() -> Option<Proxies> {
+    share::info()
+}
+
+/// Switches "Share on LAN" while connected (same ports, other bind address).
+pub async fn set_share_lan(on: bool) -> Result<Proxies, String> {
+    match rt().spawn(share::set_lan(on)).await {
+        Ok(r) => r,
+        Err(e) => Err(format!("Internal error: {e}")),
+    }
+}
+
+/// Polled by the UI while connected. `Some(message)` = the engine or the TUN helper died on its own.
+/// (With the kill switch on, traffic stays blocked until the user reconnects or disconnects.)
+pub fn health(prefs: Prefs) -> Option<String> {
+    imp::health(prefs)
+}
+
 pub fn current_version() -> &'static str {
     update::current()
 }
@@ -220,14 +433,179 @@ pub async fn update_install(rel: Release, say: &dyn Fn(String)) -> Result<String
     }
 }
 
+
+// ---------------------------------------------------------------- Bridge scanner (Scan tab)
+
+static SCAN_JOB: std::sync::Mutex<Option<tokio::task::AbortHandle>> = std::sync::Mutex::new(None);
+
+/// The bridge the last scan saved (`None` = never scanned).
+pub fn scan_saved() -> Option<ScanBest> {
+    session::saved_best(&store::Store::open())
+}
+
+#[cfg(not(feature = "demo"))]
+async fn scan_impl(say: Say<'_>) -> Result<ScanSummary, String> {
+    let store = store::Store::open();
+    say("Preparing…".into());
+    let (paths, bundle_dir) = tor_paths(&store).await?;
+    session::scan(&paths, &store, bundle_dir.as_deref(), say).await
+}
+
+#[cfg(feature = "demo")]
+async fn scan_impl(say: Say<'_>) -> Result<ScanSummary, String> {
+    for s in ["Updating bridge lists…", "Testing bridges… 96/240 · 7 answered", "Testing bridges… 240/240 · 19 answered"] {
+        say(s.into());
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    }
+    Ok(ScanSummary { best: ScanBest { transport: "obfs4".into(), addr: "203.0.113.7:443".into(), ms: 142 }, tested: 240, alive: 19 })
+}
+
+/// Tests every bridge and saves the fastest. Runs on the engine runtime; `scan_cancel()` stops it.
+pub async fn scan(say: &dyn Fn(String)) -> Result<ScanSummary, String> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let mut job = rt().spawn(async move {
+        scan_impl(&move |s: String| {
+            let _ = tx.send(s);
+        })
+        .await
+    });
+    if let Ok(mut g) = SCAN_JOB.lock() {
+        *g = Some(job.abort_handle());
+    }
+    let mut open = true;
+    loop {
+        tokio::select! {
+            m = rx.recv(), if open => match m {
+                Some(m) => say(m),
+                None => open = false,
+            },
+            r = &mut job => {
+                if let Ok(mut g) = SCAN_JOB.lock() {
+                    g.take();
+                }
+                return match r {
+                    Ok(res) => res,
+                    Err(e) if e.is_cancelled() => Err(CANCELLED.to_string()),
+                    Err(e) => Err(format!("Internal error: {e}")),
+                };
+            }
+        }
+    }
+}
+
+/// Aborts a running scan (its lyrebird child is `kill_on_drop`).
+pub async fn scan_cancel() {
+    if let Ok(mut g) = SCAN_JOB.lock() {
+        if let Some(h) = g.take() {
+            h.abort();
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Opera with the "try with Tor" fallback
+
+#[cfg(not(target_os = "android"))]
+async fn tor_paths(store: &store::Store) -> Result<(tor::Paths, Option<std::path::PathBuf>), String> {
+    let bundle_dir = bundle::prepare(store.root()).await;
+    let paths = tor::find_paths(bundle_dir.as_deref())?;
+    Ok((paths, bundle_dir))
+}
+
+#[cfg(target_os = "android")]
+async fn tor_paths(_store: &store::Store) -> Result<(tor::Paths, Option<std::path::PathBuf>), String> {
+    Ok((tor::find_paths(None)?, None))
+}
+
+/// Starts the Opera engine. If Opera's servers can't be found directly (its API is blocked or DNS is poisoned),
+/// the page says so ("try with Tor"), Tor is started, and the API / server discovery is repeated through it.
+/// As soon as the servers and credentials are in hand Tor is stopped again and Opera connects to them directly:
+/// only Opera is left running. Returns the engine and whether Tor helped.
+async fn start_opera(store: &store::Store, bypass_ir: bool, say: Say<'_>) -> Result<(opera::Instance, bool), String> {
+    say("Preparing Opera…".into());
+    let (prepared, via_tor) = match opera::prepare(store.root(), None, say).await {
+        Ok(p) => (p, false),
+        Err(first) => {
+            say(format!("Can't get Opera's servers ({first}) — try with Tor…"));
+            tokio::time::sleep(std::time::Duration::from_millis(1800)).await; // long enough to read
+            let via = |s: String| say(format!("Opera via Tor · {s}"));
+            let (paths, bundle_dir) = tor_paths(store).await.map_err(|e| format!("{first}. Tor isn't available either ({e})"))?;
+            let (inst, _bridge) = session::bootstrap(&paths, store, bundle_dir.as_deref(), false, &via)
+                .await
+                .map_err(|e| format!("{first}. Tor couldn't connect either ({e})"))?;
+            via("Tor is up, asking Opera for its servers…".into());
+            let res = opera::prepare(store.root(), Some(inst.socks_port), &via).await;
+            inst.stop_graceful().await; // Tor's only job was to fetch the server list: it is shut down here
+            match res {
+                Ok(p) => (p, true),
+                Err(e) => return Err(format!("Opera's servers couldn't be fetched even through Tor ({e})")),
+            }
+        }
+    };
+    if via_tor {
+        say("Got Opera's servers through Tor. Tor is off, connecting to Opera…".into());
+    }
+    let inst = opera::Instance::launch(prepared, bypass_ir, say).await.map_err(|e| {
+        if via_tor {
+            format!("{e} (the servers were found through Tor, but they can't be reached directly)")
+        } else {
+            e
+        }
+    })?;
+    Ok((inst, via_tor))
+}
+
+/// Starts the VeePN engine, fully automatic: the API, the guest login and the location are all chosen from what
+/// the network allows. If VeePN's API can't be reached directly (blocked domains, poisoned DNS) Tor is started
+/// just long enough to fetch the server lists, then VeePN connects to the (fastest) servers directly.
+async fn start_veepn(store: &store::Store, bypass_ir: bool, say: Say<'_>) -> Result<(veepn::Instance, bool), String> {
+    say("Preparing VeePN…".into());
+    let (prepared, via_tor) = match veepn::prepare(store.root(), None, say).await {
+        Ok(p) => (p, false),
+        Err(first) => {
+            say(format!("Can't get VeePN's servers ({first}) — try with Tor…"));
+            tokio::time::sleep(std::time::Duration::from_millis(1800)).await; // long enough to read
+            let via = |s: String| say(format!("VeePN via Tor · {s}"));
+            let (paths, bundle_dir) = tor_paths(store).await.map_err(|e| format!("{first}. Tor isn't available either ({e})"))?;
+            let (inst, _bridge) = session::bootstrap(&paths, store, bundle_dir.as_deref(), false, &via)
+                .await
+                .map_err(|e| format!("{first}. Tor couldn't connect either ({e})"))?;
+            via("Tor is up, asking VeePN for its servers…".into());
+            let res = veepn::prepare(store.root(), Some(inst.socks_port), &via).await;
+            inst.stop_graceful().await; // Tor's only job was to fetch the server lists
+            match res {
+                Ok(p) => (p, true),
+                Err(e) => return Err(format!("VeePN's servers couldn't be fetched even through Tor ({e})")),
+            }
+        }
+    };
+    if via_tor {
+        say("Got VeePN's servers through Tor. Tor is off, connecting to VeePN…".into());
+    }
+    let inst = veepn::Instance::launch(prepared, bypass_ir, say).await.map_err(|e| {
+        if via_tor {
+            format!("{e} (the servers were found through Tor, but they can't be reached directly)")
+        } else {
+            e
+        }
+    })?;
+    Ok((inst, via_tor))
+}
+
 // ---------------------------------------------------------------- demo (UI preview)
 #[cfg(feature = "demo")]
 mod imp {
-    use super::{Prefs, Say};
+    use super::{Kind, Prefs, Say};
     use std::time::Duration;
 
-    pub async fn connect(_: Prefs, say: Say<'_>) -> Result<String, String> {
-        for s in ["Testing bridges…", "Racing transports…", "Bootstrapping… 70%"] {
+    pub async fn connect(p: Prefs, say: Say<'_>) -> Result<String, String> {
+        let steps: [&str; 3] = if p.kind == Kind::Opera {
+            ["Discovering servers…", "Testing 9 servers…", "Fastest: eu5.sec-tunnel.com"]
+        } else if p.kind == Kind::Veepn {
+            ["Listing the locations…", "Testing 56 servers in all locations…", "Fastest location: NL (48 ms)"]
+        } else {
+            ["Testing bridges…", "Racing transports…", "Bootstrapping… 70%"]
+        };
+        for s in steps {
             say(s.into());
             tokio::time::sleep(Duration::from_millis(600)).await;
         }
@@ -235,25 +613,28 @@ mod imp {
     }
     pub async fn disconnect() {}
     pub fn recover() {}
+    pub fn health(_: Prefs) -> Option<String> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------- Android
 #[cfg(all(not(feature = "demo"), target_os = "android"))]
 mod imp {
     use super::{
+        opera,
         session::{self, label},
         store::Store,
-        tor::{self, Instance},
-        tun_android, Prefs, Say,
+        tor, tun_android, veepn, Active, Kind, Prefs, Say,
     };
     use crate::platform::android as jni_bridge;
     use std::{sync::Mutex, time::Duration};
     use tokio::time::sleep;
 
-    static ACTIVE: Mutex<Option<Instance>> = Mutex::new(None);
+    static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
     static TUN: Mutex<Option<tun_android::Handle>> = Mutex::new(None);
 
-    pub async fn connect(_: Prefs, say: Say<'_>) -> Result<String, String> {
+    pub async fn connect(prefs: Prefs, say: Say<'_>) -> Result<String, String> {
         disconnect().await;
 
         // Ask for the VPN consent first: nothing else works without it, and the dialog needs the user.
@@ -261,41 +642,98 @@ mod imp {
         vpn_permission().await?;
 
         let store = Store::open();
-        say("Preparing Tor…".into());
-        let paths = tor::find_paths(None)?;
-        let (inst, bridge) = session::bootstrap(&paths, &store, None, false, say).await?;
-        let route = label(&bridge);
-        let port = inst.socks_port;
-        let note = match session::verify(&inst, &route, say).await {
-            Ok(n) => n,
+        let (active, port, note) = match prefs.kind {
+            Kind::Tor => {
+                say("Preparing Tor…".into());
+                let paths = tor::find_paths(None)?;
+                let (inst, bridge) = if prefs.scanner {
+                    session::bootstrap_pinned(&paths, &store, say).await?
+                } else {
+                    session::bootstrap(&paths, &store, None, false, say).await?
+                };
+                let route = label(&bridge);
+                let port = inst.socks_port;
+                let note = match session::verify(&inst, &route, say).await {
+                    Ok(n) => n,
+                    Err(e) => {
+                        inst.stop().await;
+                        return Err(e);
+                    }
+                };
+                (Active::Tor(inst), port, note)
+            }
+            Kind::Opera => {
+                // The whole app is excluded from the VPN, so Opera's servers need no bypass list.
+                let (inst, via_tor) = super::start_opera(&store, false, say).await?;
+                let port = inst.socks_port;
+                say("Checking the connection…".into());
+                let ms = match opera::verify(port).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        inst.stop().await;
+                        return Err(e);
+                    }
+                };
+                let note = format!("{} · check {} ms{}", inst.label(), ms.as_millis(), if via_tor { " · servers found via Tor" } else { "" });
+                (Active::Opera(inst), port, note)
+            }
+            Kind::Veepn => {
+                // The whole app is excluded from the VPN, so VeePN's servers need no bypass list.
+                let (inst, via_tor) = super::start_veepn(&store, false, say).await?;
+                let port = inst.socks_port;
+                say("Checking the connection…".into());
+                let ms = match veepn::verify(port).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        inst.stop().await;
+                        return Err(e);
+                    }
+                };
+                let note = format!("{} · check {} ms{}", inst.label(), ms.as_millis(), if via_tor { " · servers found via Tor" } else { "" });
+                (Active::Veepn(inst), port, note)
+            }
+        };
+
+        // Everything (TUN, gateway) goes through the traffic meter in front of the engine's port.
+        let port = match super::meter::start(port).await {
+            Ok(p) => p,
             Err(e) => {
-                inst.stop().await;
+                active.stop(false).await;
                 return Err(e);
             }
         };
 
-        // Tor is up and listening; only now create the TUN. The whole app is excluded from the VPN
-        // (addDisallowedApplication), so Tor and its transports keep their own network path.
+        // The engine is up and listening; only now create the TUN. The whole app is excluded from the VPN
+        // (addDisallowedApplication), so Tor / Opera and their transports keep their own network path.
         say("Starting the VPN…".into());
         let fd = match start_vpn().await {
             Ok(fd) => fd,
             Err(e) => {
                 let _ = jni_bridge::vpn_stop();
-                inst.stop().await;
+                active.stop(false).await;
                 return Err(e);
             }
         };
         match tun_android::start(fd, port) {
             Ok(h) => {
+                if let Err(e) = super::share::start(port, prefs.share_lan).await {
+                    h.stop().await;
+                    let _ = jni_bridge::vpn_stop();
+                    active.stop(false).await;
+                    return Err(e);
+                }
                 *TUN.lock().unwrap() = Some(h);
-                *ACTIVE.lock().unwrap() = Some(inst);
-                super::remote::spawn_refresh(port);
+                if matches!(active, Active::Tor(_)) {
+                    super::remote::spawn_refresh(port);
+                }
+                *ACTIVE.lock().unwrap() = Some(active);
                 super::SOCKS.store(port, std::sync::atomic::Ordering::Relaxed);
+                super::LIVE_KIND.store(prefs.kind.code(), std::sync::atomic::Ordering::Relaxed);
                 Ok(format!("{note} · VPN is on"))
             }
             Err(e) => {
                 let _ = jni_bridge::vpn_stop();
-                inst.stop().await;
+                active.stop(false).await;
                 Err(e)
             }
         }
@@ -335,45 +773,79 @@ mod imp {
 
     pub async fn disconnect() {
         super::SOCKS.store(0, std::sync::atomic::Ordering::Relaxed);
+        super::LIVE_KIND.store(255, std::sync::atomic::Ordering::Relaxed);
+        super::share::stop().await;
+        super::meter::stop();
         let t = TUN.lock().unwrap().take();
         if let Some(t) = t {
             t.stop().await; // stop forwarding before the interface goes away
         }
         let _ = jni_bridge::vpn_stop();
-        let inst = ACTIVE.lock().unwrap().take();
-        if let Some(i) = inst {
-            i.stop_graceful().await;
+        let a = ACTIVE.lock().unwrap().take();
+        if let Some(a) = a {
+            a.stop(true).await;
         }
     }
 
     pub fn recover() {}
+
+    /// The VpnService interface stays up when the engine dies, so nothing can leak (the system blocks the
+    /// app's traffic into a dead proxy) — the user only needs to know.
+    pub fn health(_: Prefs) -> Option<String> {
+        let mut g = ACTIVE.lock().ok()?;
+        let a = g.as_mut()?;
+        if a.alive() {
+            None
+        } else {
+            Some(format!("{} stopped. Tap to reconnect.", a.name()))
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Linux / Windows
 #[cfg(all(not(feature = "demo"), not(target_os = "android")))]
 mod imp {
     use super::{
-        bundle,
+        bundle, moat, opera,
         session::{self, label},
-        moat, sysproxy,
+        share,
         store::Store,
-        tor::{self, Instance},
-        tun, Prefs, Say,
+        sysproxy, tor, tun, veepn, Active, Kind, Prefs, Say,
     };
     use std::sync::Mutex;
 
-    static ACTIVE: Mutex<Option<Instance>> = Mutex::new(None);
+    static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
     static TUN: Mutex<Option<tun::Session>> = Mutex::new(None);
 
     pub async fn connect(prefs: Prefs, say: Say<'_>) -> Result<String, String> {
         disconnect().await;
         let store = Store::open();
+
+        // A kill switch left behind by a helper that was killed would block this very connection attempt.
+        if tun::stale_killswitch() {
+            say("Removing a leftover kill switch…".into());
+            tun::cleanup_stale(&store).await?;
+        }
+
+        match prefs.kind {
+            Kind::Tor => connect_tor(prefs, &store, say).await,
+            Kind::Opera => connect_opera(prefs, &store, say).await,
+            Kind::Veepn => connect_veepn(prefs, &store, say).await,
+        }
+    }
+
+    async fn connect_tor(prefs: Prefs, store: &Store, say: Say<'_>) -> Result<String, String> {
         say("Preparing Tor…".into());
         let bundle_dir = bundle::prepare(store.root()).await;
         let paths = tor::find_paths(bundle_dir.as_deref())?;
 
         // TUN mode can only keep Tor's own traffic out of the tunnel by destination IP (no Snowflake).
-        let (inst, bridge) = session::bootstrap(&paths, &store, bundle_dir.as_deref(), prefs.tun, say).await?;
+        // Scanner on: use the bridge the Scan tab saved. Off: the usual automatic search.
+        let (inst, bridge) = if prefs.scanner {
+            session::bootstrap_pinned(&paths, store, say).await?
+        } else {
+            session::bootstrap(&paths, store, bundle_dir.as_deref(), prefs.tun, say).await?
+        };
         let route = label(&bridge);
         let port = inst.socks_port;
         let note = match session::verify(&inst, &route, say).await {
@@ -383,64 +855,180 @@ mod imp {
                 return Err(e);
             }
         };
-
-        if prefs.tun {
+        let bypass = if prefs.tun {
             say("Preparing the tunnel…".into());
-            let bypass = match tun::bypass_list(&bridge, &inst).await {
+            match tun::bypass_list(&bridge, &inst).await {
                 Ok(b) => b,
                 Err(e) => {
                     inst.stop().await;
                     return Err(e);
                 }
-            };
-            match tun::start(port, &bypass, &store, say).await {
-                Ok(s) => {
-                    *TUN.lock().unwrap() = Some(s);
-                    *ACTIVE.lock().unwrap() = Some(inst);
-                    moat::spawn_refresh(port, store.moat_cache());
-                    super::remote::spawn_refresh(port);
-                super::SOCKS.store(port, std::sync::atomic::Ordering::Relaxed);
-                    let ir = if prefs.bypass_ir { " · .ir bypass works in system-proxy mode only" } else { "" };
-                    Ok(format!("{note} · TUN is on{ir}"))
-                }
-                Err(e) => {
-                    inst.stop().await;
-                    Err(e)
-                }
             }
         } else {
-            match sysproxy::enable(port, prefs.bypass_ir, &store) {
-                Ok(r) => {
-                    *ACTIVE.lock().unwrap() = Some(inst);
+            Vec::new()
+        };
+        finish(prefs, Active::Tor(inst), port, bypass, tun::Verify::Tor, note, store, say).await
+    }
+
+    async fn connect_opera(prefs: Prefs, store: &Store, say: Say<'_>) -> Result<String, String> {
+        // `.ir` direct connections would loop back into the tunnel, so that bypass is system-proxy only.
+        let (inst, via_tor) = super::start_opera(store, prefs.bypass_ir && !prefs.tun, say).await?;
+        let port = inst.socks_port;
+        say("Checking the connection…".into());
+        let ms = match opera::verify(port).await {
+            Ok(d) => d,
+            Err(e) => {
+                inst.stop().await;
+                return Err(e);
+            }
+        };
+        let note = format!("{} · check {} ms{}", inst.label(), ms.as_millis(), if via_tor { " · servers found via Tor" } else { "" });
+        let bypass = if prefs.tun {
+            say("Preparing the tunnel…".into());
+            inst.bypass_cidrs()
+        } else {
+            Vec::new()
+        };
+        finish(prefs, Active::Opera(inst), port, bypass, tun::Verify::Generic, note, store, say).await
+    }
+
+    async fn connect_veepn(prefs: Prefs, store: &Store, say: Say<'_>) -> Result<String, String> {
+        // `.ir` direct connections would loop back into the tunnel, so that bypass is system-proxy only.
+        let (inst, via_tor) = super::start_veepn(store, prefs.bypass_ir && !prefs.tun, say).await?;
+        let port = inst.socks_port;
+        say("Checking the connection…".into());
+        let ms = match veepn::verify(port).await {
+            Ok(d) => d,
+            Err(e) => {
+                inst.stop().await;
+                return Err(e);
+            }
+        };
+        let note = format!("{} · check {} ms{}", inst.label(), ms.as_millis(), if via_tor { " · servers found via Tor" } else { "" });
+        let bypass = if prefs.tun {
+            say("Preparing the tunnel…".into());
+            inst.bypass_cidrs()
+        } else {
+            Vec::new()
+        };
+        finish(prefs, Active::Veepn(inst), port, bypass, tun::Verify::Generic, note, store, say).await
+    }
+
+    /// Same last step for all engines: system proxy or TUN, pointed at the engine's SOCKS port.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish(
+        prefs: Prefs,
+        active: Active,
+        port: u16,
+        bypass: Vec<String>,
+        verify: tun::Verify,
+        note: String,
+        store: &Store,
+        say: Say<'_>,
+    ) -> Result<String, String> {
+        let tor_extras = matches!(active, Active::Tor(_));
+        // Everything (system proxy gateway, TUN) goes through the traffic meter in front of the engine's port.
+        let port = match super::meter::start(port).await {
+            Ok(p) => p,
+            Err(e) => {
+                active.stop(false).await;
+                return Err(e);
+            }
+        };
+        // HTTP + SOCKS5 ports (optionally shared on the LAN) in front of the engine: the system proxy uses them.
+        let gw = match share::start(port, prefs.share_lan).await {
+            Ok(i) => i,
+            Err(e) => {
+                active.stop(false).await;
+                return Err(e);
+            }
+        };
+        let result = if prefs.tun {
+            match tun::start(port, &bypass, prefs.kill_switch, verify, store, say).await {
+                Ok((s, warn)) => {
+                    *TUN.lock().unwrap() = Some(s);
+                    let ir = if prefs.bypass_ir { " · .ir bypass works in system-proxy mode only" } else { "" };
+                    let ks = if prefs.kill_switch { " · kill switch on" } else { "" };
+                    Ok(format!("{note} · TUN is on{ks}{ir}{warn}"))
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            sysproxy::enable(gw.http, gw.socks, prefs.bypass_ir, store).map(|r| format!("{note} · {r}"))
+        };
+        match result {
+            Ok(msg) => {
+                *ACTIVE.lock().unwrap() = Some(active);
+                if tor_extras {
                     moat::spawn_refresh(port, store.moat_cache());
                     super::remote::spawn_refresh(port);
+                }
                 super::SOCKS.store(port, std::sync::atomic::Ordering::Relaxed);
-                    Ok(format!("{note} · {r}"))
-                }
-                Err(e) => {
-                    inst.stop().await;
-                    Err(e)
-                }
+                super::LIVE_KIND.store(prefs.kind.code(), std::sync::atomic::Ordering::Relaxed);
+                Ok(msg)
+            }
+            Err(e) => {
+                share::stop().await;
+                super::meter::stop();
+                active.stop(false).await;
+                Err(e)
             }
         }
     }
 
     pub async fn disconnect() {
         super::SOCKS.store(0, std::sync::atomic::Ordering::Relaxed);
+        super::LIVE_KIND.store(255, std::sync::atomic::Ordering::Relaxed);
+        share::stop().await;
+        super::meter::stop();
         sysproxy::disable(&Store::open());
-        // routes/DNS first, then Tor (otherwise traffic would be sent into a dead proxy)
+        // routes/DNS first, then the engine (otherwise traffic would be sent into a dead proxy)
         let t = TUN.lock().unwrap().take();
         if let Some(t) = t {
             tun::stop(t).await;
         }
-        let inst = ACTIVE.lock().unwrap().take();
-        if let Some(i) = inst {
-            i.stop_graceful().await;
+        let a = ACTIVE.lock().unwrap().take();
+        if let Some(a) = a {
+            a.stop(true).await;
         }
     }
 
     /// Call once at startup: if a previous run died with the system proxy still set, undo it.
     pub fn recover() {
         sysproxy::disable(&Store::open());
+    }
+
+    pub fn health(prefs: Prefs) -> Option<String> {
+        let mut engine: Option<&'static str> = None;
+        if let Ok(mut g) = ACTIVE.lock() {
+            if let Some(a) = g.as_mut() {
+                if !a.alive() {
+                    engine = Some(a.name());
+                }
+            }
+        }
+        let mut tun_on = false;
+        let mut helper_dead = false;
+        if let Ok(mut g) = TUN.lock() {
+            if let Some(t) = g.as_mut() {
+                tun_on = true;
+                if !t.healthy() {
+                    helper_dead = true;
+                }
+            }
+        }
+        let what = match (engine, helper_dead) {
+            (Some(n), _) => format!("{n} stopped"),
+            (None, true) => "The TUN helper stopped".to_string(),
+            _ => return None,
+        };
+        let tail = if tun_on && prefs.kill_switch {
+            "Traffic is blocked by the kill switch. Tap to reconnect."
+        } else if tun_on {
+            "Traffic may be going direct. Tap to reconnect."
+        } else {
+            "Tap to reconnect."
+        };
+        Some(format!("{what}. {tail}"))
     }
 }

@@ -111,6 +111,7 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 .tabs button.on{color:var(--red)}
 .tabs button:active{transform:scale(.92)}
 .tabs .ic{width:25px;height:25px}
+.tabs.t3 .hl{width:calc(33.3333% - 2.667px)}
 
 @media(min-width:700px){
   .tabs{left:50%;right:auto;width:440px;margin-left:-220px}
@@ -125,3 +126,66 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
   h2{transition:transform .55s,color .55s}h2:hover{transform:translateX(4px)}
 }
 @media(prefers-reduced-motion:reduce){*{animation-duration:.01ms!important;transition-duration:.01ms!important}}
+
+/* ---------------- Type selector: glass drop-down ---------------- */
+.grp.sel{position:relative;overflow:visible;z-index:25;margin-bottom:14px}
+.grp.sel .li{border-bottom:0;border-radius:16px}
+.li .val{display:flex;align-items:center;gap:6px;flex:none;color:var(--mut);font-size:15px;font-weight:500}
+.chev{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;transition:transform .28s cubic-bezier(.32,.72,0,1)}
+.sel.open .chev{transform:rotate(180deg)}
+.scrim{position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.28)}
+.gmenu{position:absolute;left:0;right:0;top:calc(100% + 8px);z-index:30;padding:6px;border-radius:20px;transform-origin:top center;
+  background:linear-gradient(180deg,rgba(255,255,255,.16),rgba(255,255,255,.05)),rgba(30,30,34,.82);
+  border:1px solid rgba(255,255,255,.18);
+  box-shadow:0 22px 48px rgba(0,0,0,.6),inset 0 1px 0 rgba(255,255,255,.28),inset 0 -1px 0 rgba(255,255,255,.04);
+  animation:gmenu .24s cubic-bezier(.16,.84,.24,1) both}
+@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+  .gmenu{background:linear-gradient(180deg,rgba(255,255,255,.18),rgba(255,255,255,.04)),rgba(40,40,46,.46);
+    -webkit-backdrop-filter:blur(24px) saturate(1.7);backdrop-filter:blur(24px) saturate(1.7)}
+}
+@keyframes gmenu{from{opacity:0;transform:translateY(-8px) scale(.96)}to{opacity:1;transform:none}}
+.gopt{display:flex;align-items:center;gap:12px;width:100%;padding:12px 14px;border-radius:14px;text-align:left;color:var(--fg);transition:background-color .2s}
+.gopt .t{flex:1;min-width:0}
+.gopt .t b{display:block;font-weight:600;font-size:16px}
+.gopt .t small{display:block;margin-top:2px;color:var(--mut);font-size:13.5px}
+.gopt .tick{width:20px;height:20px;flex:none;fill:none;stroke:var(--green);stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round;opacity:0;transform:scale(.6);transition:opacity .2s,transform .3s cubic-bezier(.3,1.4,.5,1)}
+.gopt.on{background:rgba(255,255,255,.1)}
+.gopt.on .tick{opacity:1;transform:none}
+.gopt:active{background:rgba(255,255,255,.16)}
+@media (hover:hover){.gopt:hover{background:rgba(255,255,255,.08)}}
+.gopt:focus-visible{outline:2px solid var(--red);outline-offset:-2px}
+
+/* ---------------- Proxy ports panel (top left, while connected) ---------------- */
+.netb{position:absolute;z-index:31;top:calc(12px + env(safe-area-inset-top,0px));left:14px;width:44px;height:44px;border-radius:50%;
+  display:grid;place-items:center;color:#fff;background:rgba(255,255,255,.1);border:1px solid var(--line);
+  animation:updin .55s cubic-bezier(.3,1.4,.5,1) backwards;transition:transform .35s cubic-bezier(.3,1.5,.5,1),background-color .3s,color .3s}
+.netb .ic{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.netb.open{color:var(--green);background:rgba(48,209,88,.14)}
+.netb:focus-visible{outline:2px solid var(--red);outline-offset:2px}
+.npanel{position:absolute;z-index:30;left:14px;right:14px;top:calc(64px + env(safe-area-inset-top,0px));padding:6px;border-radius:20px;transform-origin:top left;
+  background:linear-gradient(180deg,rgba(255,255,255,.16),rgba(255,255,255,.05)),rgba(30,30,34,.84);
+  border:1px solid rgba(255,255,255,.18);box-shadow:0 22px 48px rgba(0,0,0,.6),inset 0 1px 0 rgba(255,255,255,.28);
+  animation:gmenu .24s cubic-bezier(.16,.84,.24,1) both}
+@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+  .npanel{background:linear-gradient(180deg,rgba(255,255,255,.18),rgba(255,255,255,.04)),rgba(40,40,46,.46);
+    -webkit-backdrop-filter:blur(24px) saturate(1.7);backdrop-filter:blur(24px) saturate(1.7)}
+}
+.npanel .li{border-bottom:1px solid rgba(255,255,255,.1);border-radius:14px 14px 0 0}
+.pr{display:flex;align-items:center;gap:12px;width:100%;padding:13px 14px;border-radius:12px;text-align:left;color:var(--fg);transition:background-color .2s}
+.pr .k{width:68px;flex:none;color:var(--mut);font-size:13.5px;font-weight:600;letter-spacing:.02em}
+.pr .v{flex:1;min-width:0;font-size:16px;font-weight:500;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pr .cp{flex:none;color:var(--mut);font-size:13px}
+.pr:active{background:rgba(255,255,255,.12)}
+@media (hover:hover){.pr:hover{background:rgba(255,255,255,.07)}}
+.nwarn{display:block;padding:8px 14px 10px;color:var(--mut);font-size:13px}
+
+/* ---------------- Home: IP + speed under the button ---------------- */
+.stats{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;max-width:360px;margin-top:-6px}
+.chip{display:flex;align-items:center;gap:8px;padding:9px 13px;border-radius:14px;background:var(--card);border:1px solid var(--line);
+  font-size:14px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+.chip svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.chip .mut{color:var(--mut);font-weight:500}
+.chip.ipc{flex:1 1 100%;justify-content:center}
+.chip.dn svg{color:var(--green)}
+.chip.up svg{color:var(--red)}
+.chip.dn,.chip.up{flex:1 1 0;min-width:120px;justify-content:center}

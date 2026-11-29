@@ -30,21 +30,32 @@ static FAST: OnceLock<bool> = OnceLock::new();
 const LOW_POWER_OPTS: &str = "DormantClientTimeout 10 minutes\nDormantCanceledByStartup 1\n";
 static LOW_POWER: OnceLock<bool> = OnceLock::new();
 
+/// Robustness options: a stream whose circuit stalls is retried on another circuit after 30 s instead of waiting
+/// for the default timeout, and keep-alives stop NAT / mobile-network boxes from silently dropping the link to
+/// the bridge. Verified on their own like the other sets.
+const TUNE_OPTS: &str = "CircuitStreamTimeout 30\nKeepalivePeriod 30\n";
+static TUNE: OnceLock<bool> = OnceLock::new();
+
 pub async fn probe_extras(paths: &Paths) {
     if FAST.get().is_some() {
         return;
     }
-    let ok = verify_extras(paths, FAST_OPTS).await;
-    let _ = FAST.set(ok);
-    let lp = verify_extras(paths, LOW_POWER_OPTS).await;
+    // The three checks are independent processes: run them side by side (each used to wait for the previous one).
+    let (ok, lp, tune) = tokio::join!(
+        verify_extras(paths, FAST_OPTS, "fast"),
+        verify_extras(paths, LOW_POWER_OPTS, "power"),
+        verify_extras(paths, TUNE_OPTS, "tune")
+    );
     let _ = LOW_POWER.set(lp);
+    let _ = TUNE.set(tune);
+    let _ = FAST.set(ok); // last: `FAST.get().is_some()` above means "all three are known"
 }
 
-async fn verify_extras(paths: &Paths, opts: &str) -> bool {
+async fn verify_extras(paths: &Paths, opts: &str, tag: &str) -> bool {
     let id = std::process::id();
     let tmp = std::env::temp_dir();
-    let data = tmp.join(format!("xvpn-verify-{id}"));
-    let rc = tmp.join(format!("xvpn-verify-{id}.torrc"));
+    let data = tmp.join(format!("xvpn-verify-{id}-{tag}"));
+    let rc = tmp.join(format!("xvpn-verify-{id}-{tag}.torrc"));
     let _ = std::fs::create_dir_all(&data);
     if std::fs::write(&rc, format!("DataDirectory {}\n{}", data.display(), opts)).is_err() {
         return false;
@@ -153,6 +164,8 @@ fn free_ports() -> (u16, u16) {
 }
 
 pub struct Instance {
+    /// Every bridge in this Tor's torrc, the primary first (empty = direct). TUN mode keeps all of them outside the tunnel.
+    pub bridges: Vec<Bridge>,
     child: Child,
     rx: watch::Receiver<u8>,
     data_dir: PathBuf,
@@ -204,7 +217,7 @@ impl Instance {
             }
         }
         let mut ips: Vec<String> = Vec::new();
-        for fp in fps.iter().take(8) {
+        for fp in fps.iter().take(40) {
             let Ok(r) = self.ctl(vec![format!("GETINFO ns/id/{fp}")]).await else { continue };
             for l in r.iter().flatten() {
                 // r <nick> <id> <digest> <date> <time> <IP> <ORPort> <DirPort>
@@ -282,7 +295,7 @@ fn parse_pct(line: &str) -> Option<u8> {
 
 /// Starts one Tor with its own SOCKS + control port. `bridge = None` means "connect directly".
 /// Must be called inside a tokio runtime (it spawns the stdout reader).
-pub fn start(paths: &Paths, data_dir: &Path, bridge: Option<&Bridge>) -> Result<Instance, String> {
+pub fn start(paths: &Paths, data_dir: &Path, bridge: Option<&Bridge>, backups: &[Bridge]) -> Result<Instance, String> {
     if let Some(parent) = data_dir.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -297,6 +310,7 @@ pub fn start(paths: &Paths, data_dir: &Path, bridge: Option<&Bridge>) -> Result<
         data_dir.display(),
         std::process::id()
     );
+    let mut all: Vec<Bridge> = bridge.cloned().into_iter().collect();
     if let Some(b) = bridge {
         if b.transport != "vanilla" {
             let pt = match b.transport.as_str() {
@@ -309,12 +323,20 @@ pub fn start(paths: &Paths, data_dir: &Path, bridge: Option<&Bridge>) -> Result<
             rc.push_str(&format!("ClientTransportPlugin {} exec {}\n", b.transport, pt.display()));
         }
         rc.push_str(&format!("UseBridges 1\nBridge {}\n", b.line));
+        // Fail-over bridges (same transport, so the one ClientTransportPlugin line above serves them all).
+        for x in backups.iter().filter(|x| x.transport == b.transport && x.line != b.line) {
+            rc.push_str(&format!("Bridge {}\n", x.line));
+            all.push(x.clone());
+        }
     }
     if FAST.get().copied().unwrap_or(false) {
         rc.push_str(FAST_OPTS);
     }
     if LOW_POWER.get().copied().unwrap_or(false) {
         rc.push_str(LOW_POWER_OPTS);
+    }
+    if TUNE.get().copied().unwrap_or(false) {
+        rc.push_str(TUNE_OPTS);
     }
     let rc_path = data_dir.with_extension("torrc");
     std::fs::write(&rc_path, rc).map_err(|e| format!("Can't write torrc ({e})"))?;
@@ -346,5 +368,5 @@ pub fn start(paths: &Paths, data_dir: &Path, bridge: Option<&Bridge>) -> Result<
         }
     });
 
-    Ok(Instance { child, rx, data_dir: data_dir.to_path_buf(), control_port, socks_port })
+    Ok(Instance { bridges: all, child, rx, data_dir: data_dir.to_path_buf(), control_port, socks_port })
 }
