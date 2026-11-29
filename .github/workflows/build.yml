@@ -68,7 +68,7 @@ jobs:
       - name: Build the TUN helper (embedded into the AppImage)
         run: |
           cargo build --release --manifest-path helper/Cargo.toml
-          cp helper/target/release/opera-vpn-helper sidecar/opera-vpn-helper.bin
+          cp helper/target/release/x-vpn-helper sidecar/x-vpn-helper.bin
       - name: Bundle AppImage
         env:
           NO_STRIP: "true"
@@ -138,7 +138,7 @@ jobs:
       - name: Build the TUN helper and fetch Wintun (both embedded into the exe)
         run: |
           cargo build --release --manifest-path helper/Cargo.toml
-          Copy-Item helper/target/release/opera-vpn-helper.exe sidecar/opera-vpn-helper.bin
+          Copy-Item helper/target/release/x-vpn-helper.exe sidecar/x-vpn-helper.bin
           curl.exe -fL -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
           $h = (Get-FileHash wintun.zip -Algorithm SHA256).Hash.ToLower()
           if ($h -ne "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51") { throw "wintun.zip hash mismatch: $h" }
@@ -150,7 +150,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          cp "$(find target/dx -name 'opera-vpn.exe' | head -n1)" dist/XVPN-portable.exe
+          cp "$(find target/dx -name 'x-vpn.exe' | head -n1)" dist/XVPN-portable.exe
           cp "$(find target/dx -name '*setup*.exe' | head -n1)" dist/XVPN-setup.exe
       - uses: actions/upload-artifact@v4
         with: { name: windows, path: dist/* }
