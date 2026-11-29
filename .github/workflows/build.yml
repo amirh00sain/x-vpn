@@ -200,6 +200,11 @@ jobs:
             find tor-android/$a -type f | head -20
           done
       - name: Merge into one universal APK and sign
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           python3 - <<'PY'
           import zipfile, glob, os
@@ -230,10 +235,20 @@ jobs:
           PY
           BT=$(ls -d $ANDROID_HOME/build-tools/34.0.0)
           $BT/zipalign -f -p 4 abi/universal-unsigned.apk abi/universal-aligned.apk
-          keytool -genkeypair -keystore ci.jks -storepass android -keypass android -alias key \
-            -dname "CN=XVPN" -keyalg RSA -keysize 2048 -validity 10000
+          # In-app updates only install over an older build that was signed with the SAME key. Put your keystore
+          # in the repo secrets (ANDROID_KEYSTORE_B64 = base64 of the .jks, ANDROID_KEYSTORE_PASSWORD,
+          # optional ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD); without it a throw-away key is made every run.
+          if [ -n "${ANDROID_KEYSTORE_B64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > ci.jks
+            KS_PASS="$ANDROID_KEYSTORE_PASSWORD"; KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"; KEY_ALIAS="${ANDROID_KEY_ALIAS:-key}"
+          else
+            echo "::warning::No ANDROID_KEYSTORE_B64 secret - signing with a throw-away key, so this APK can NOT be installed over an older build (in-app update will fail)"
+            KS_PASS=android; KEY_PASS=android; KEY_ALIAS=key
+            keytool -genkeypair -keystore ci.jks -storepass android -keypass android -alias key \
+              -dname "CN=XVPN" -keyalg RSA -keysize 2048 -validity 10000
+          fi
           mkdir -p dist
-          $BT/apksigner sign --ks ci.jks --ks-pass pass:android --key-pass pass:android \
+          $BT/apksigner sign --ks ci.jks --ks-pass "pass:$KS_PASS" --key-pass "pass:$KEY_PASS" --ks-key-alias "$KEY_ALIAS" \
             --out dist/XVPN-universal.apk abi/universal-aligned.apk
       - uses: actions/upload-artifact@v4
         with: { name: android, path: dist/* }
