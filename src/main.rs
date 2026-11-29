@@ -33,7 +33,25 @@ struct Ctx {
     prefs: Signal<Prefs>,
 }
 
+/// AppImage only: the CI step "Make the AppImage distro-independent" rewrites the absolute `/usr`
+/// paths inside the bundled libwebkit2gtk to relative ones (`././`), so WebKit finds its helper
+/// processes (WebKitNetworkProcess, ...) inside the AppImage no matter where the host distro keeps
+/// them. Relative paths resolve against the cwd, so start in `<AppDir>/usr`.
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+fn enter_appdir() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(bin) = exe.parent() else { return };
+    let Some(usr) = bin.parent() else { return };
+    if bin.file_name().is_some_and(|n| n == "bin")
+        && usr.join("lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitNetworkProcess").exists()
+    {
+        let _ = std::env::set_current_dir(usr);
+    }
+}
+
 fn main() {
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    enter_appdir();
     #[cfg(feature = "desktop")]
     {
         use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
