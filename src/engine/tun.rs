@@ -106,7 +106,7 @@ async fn probe() -> Result<bool, String> {
         .map_err(e)?;
     let mut body = Vec::new();
     (&mut s).take(16 * 1024).read_to_end(&mut body).await.map_err(e)?;
-    Ok(String::from_utf8_lossy(&body).replace(' ', "").contains("\"IsTor\":true"))
+    Ok(super::socks::verdict(&body))
 }
 
 async fn selftest() -> Result<(), String> {

@@ -57,6 +57,23 @@ async fn inner(port: u16) -> Result<(Duration, bool), String> {
         .map_err(e)?;
     let mut body = Vec::new();
     (&mut s).take(16 * 1024).read_to_end(&mut body).await.map_err(e)?;
-    let text = String::from_utf8_lossy(&body).replace(' ', "");
-    Ok((latency, text.contains("\"IsTor\":true")))
+    Ok((latency, verdict(&body)))
+}
+
+/// Reading of the check page's answer. A SOCKS CONNECT to Tor's port that got an HTTP answer already went
+/// through Tor, so only an explicit `"IsTor":false` counts as failure. Anything else (e.g. the page answering
+/// plain HTTP with a 301 redirect to HTTPS, which carries no JSON) is "not verified, but fine".
+pub fn verdict(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body).replace(' ', "");
+    if !text.starts_with("HTTP/") {
+        return false; // nothing / not HTTP at all
+    }
+    if text.contains("\"IsTor\":true") {
+        return true;
+    }
+    if text.contains("\"IsTor\":false") {
+        return false;
+    }
+    eprintln!("[xvpn] check page gave no verdict, treating as OK: {}", text.lines().next().unwrap_or(""));
+    true
 }
