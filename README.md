@@ -1,0 +1,98 @@
+# One-button Tor client (Rust / Dioxus)
+
+UI ported from musicxs (colors, glass blur, floating dock, motion blur). Engine: **Tor** with bridges.
+
+## Status (read this)
+
+Written without a Rust toolchain or network access to compile: **never compiled, never run**. Expect compiler
+errors on the first `cargo check` (also in `helper/`). The external APIs it relies on were checked against the
+published sources: tun2proxy 0.8.7 (`Args` via clap `try_parse_from`, `general_run_async`), dx 0.7.10
+(`WRY_ANDROID_KOTLIN_FILES_OUT_DIR` hook), wintun 0.14.1 (SHA-256 pinned in CI). Still unverified: `dx bundle`
+flags, the universal-APK merge, the exact Expert Bundle layout (`tor/libTor.so`, `tor/pluggable_transports/*`,
+Android names guessed from Tor Browser's build scripts), that `useLegacyPackaging` patching matches dx's
+generated `build.gradle.kts`, and the TUN setup/teardown on real machines. The TUN code changes routes and DNS
+as root: test it in a VM first.
+
+## Modes
+
+**System proxy (desktop)** - Tor's SOCKS5 listener on 127.0.0.1 is set as the system proxy: Windows registry +
+WinINet refresh, GNOME gsettings, KDE `kioslaverc`. The previous settings are saved to a marker file and restored
+on disconnect and after a crash (`recover()` at startup). `.ir` bypass works here (`*.ir` exclusion).
+
+**TUN (desktop)** - needs administrator rights, so it runs in a separate helper (`helper/`, tun2proxy inside):
+
+1. connect as usual (Tor up, verified), without any tunnel yet;
+2. work out Tor's own addresses: bridge IP / webtunnel+meek hosts, or the entry guards (ControlPort) when direct;
+3. start the helper elevated (Linux: `pkexec`, the helper is first copied to root-owned
+   `/usr/local/lib/opera-vpn/`; Windows: UAC through PowerShell). It calls back over a loopback socket with a token;
+4. it creates the TUN device, routes everything into it except those addresses, and answers DNS with tun2proxy's
+   virtual DNS (names are resolved by the Tor exit, no DNS leak);
+5. the app tests the tunnel end to end (`check.torproject.org` by name must say `IsTor:true`), else it tears down.
+
+Closing the control socket (disconnect, or the app crashing) makes the helper restore routes/DNS and exit.
+
+**Android** - `VpnService` (`android/OperaVpn.kt`) only creates the TUN interface; the whole app is excluded from
+the VPN (`addDisallowedApplication`), so Tor and its transports keep their own path. The fd goes to tun2proxy in the
+app process, which forwards to Tor's SOCKS5 listener. No system proxy is set anywhere: the proxy only listens.
+`libTor.so`, `libLyrebird.so`, ... are injected into the APK by CI (`lib/<abi>/`) and executed from
+`nativeLibraryDir`. No Moat API on Android (bridges: `bridges.txt`, the bundle's `pt_config.json`).
+
+## Limits of TUN on desktop (by design, not bugs)
+
+- **No Snowflake**: Tor's connections can only be kept out of the tunnel by destination IP; Snowflake talks to
+  random WebRTC peers. TUN mode skips it (use system-proxy mode, or obfs4/webtunnel bridges). Android has no such
+  limit (whole-app exclusion).
+- **webtunnel / meek**: the host is resolved before the tunnel starts and bypassed by IP. If the CDN returns other
+  addresses later, or the bridge connection drops and is re-resolved through the tunnel, it can stall until you
+  reconnect. obfs4 / plain bridges and direct (guards) don't have this problem.
+- **IPv6** is not tunnelled: Linux black-holes it while TUN is up (`ip -6 route add blackhole`), Windows does not
+  (possible leak). UDP other than DNS is dropped (Tor has no UDP), so QUIC falls back to TCP.
+- `.ir` bypass is system-proxy only.
+- If the helper is killed with SIGKILL / power loss, Linux can keep a bind-mounted `/etc/resolv.conf` and the IPv6
+  black-hole routes until reboot (`sudo umount /etc/resolv.conf`, `sudo ip -6 route flush type blackhole`).
+- Android: if the user revokes the VPN from system settings the app isn't told (no state callback yet).
+
+## Build
+
+CI downloads Tor Expert Bundle `TOR_BUNDLE` (16.0.3, tor 0.4.9.17 when written) from dist.torproject.org and
+embeds it. Checksums/signatures of that download are **not** verified yet. Locally:
+
+```bash
+# desktop with TUN: cargo build --release --manifest-path helper/Cargo.toml, then run with
+# OPERA_VPN_HELPER=helper/target/release/opera-vpn-helper (or copy it next to the exe)
+cargo install dioxus-cli --version 0.7.10 --locked
+dx serve --platform desktop --features demo        # UI preview, routes nothing
+# real engine, without embedding: put the unpacked bundle somewhere and
+OPERA_VPN_TOR_DIR=/path/to/bundle dx serve --platform desktop
+# embedding: save the .tar.gz as sidecar/tor-bundle.tar.gz, then add --features embed-tor
+```
+
+Your own bridges: `<config>/opera-vpn/bridges.txt`, one per line (from bridges.torproject.org, Tor Browser, Orbot).
+
+## Not done
+
+- Meek-fronted access to the circumvention API (Tor Browser does this); here it is direct, or through Tor after connecting.
+- Download-speed measurement and bridge switching: only time-to-first-stream and NEWNYM.
+- Hyprland etc.: no `gsettings`, so system-proxy mode only reports the SOCKS5 address (use TUN there).
+- macOS, a polkit policy for a nicer prompt, TUN kill-switch / state callbacks.
+
+## Layout
+
+```
+src/main.rs            UI: App (dock), HomeTab, SettingsTab, Row
+src/engine/mod.rs      Prefs, Status, connect/disconnect/recover, own tokio runtime, desktop + Android flows
+src/engine/session.rs  route search (bridges, race, snowflake/meek), verify through SOCKS
+src/engine/sysproxy.rs system proxy with save/restore (Windows / GNOME / KDE)
+src/engine/tun.rs      desktop TUN: bypass list, helper control socket, end-to-end test
+src/engine/helper.rs   stage + elevate the helper (pkexec / UAC)
+src/engine/tun_android.rs  TUN fd -> tun2proxy
+helper/                elevated tun2proxy runner (own crate, embedded by CI)
+android/OperaVpn.kt    VpnService + consent activity; build.rs injects it into dx's Gradle project
+src/engine/tor.rs      find binaries, torrc, spawn tor, bootstrap %, ControlPort NEWNYM
+src/engine/bundle.rs   unpack embedded Expert Bundle, read pt_config.json bridges
+src/engine/moat.rs     circumvention API client (direct or via Tor)
+src/engine/bridges.rs  bridge parsing + parallel probe
+src/engine/socks.rs    tiny SOCKS5 client for the post-connect check
+src/engine/store.rs    config dir, data dirs, last route, bridge sources
+bridges/builtin.txt    optional extra built-in bridges (empty template)
+```

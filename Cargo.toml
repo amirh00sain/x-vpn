@@ -1,0 +1,43 @@
+[package]
+name = "opera-vpn"
+version = "0.1.0"
+edition = "2021"
+description = "One-button Tor client (Dioxus)"
+license = "MIT"
+
+[dependencies]
+dioxus = { version = "0.7", features = [] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "process", "io-util", "sync"] }
+serde_json = "1"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+open = "5"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
+flate2 = "1"
+tar = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+# TUN fd -> Tor's SOCKS5 listener (virtual DNS, so names are resolved by the Tor exit)
+tun2proxy = "0.8"
+clap = { version = "4", features = ["derive"] }
+
+[features]
+default = ["desktop"]
+desktop = ["dioxus/desktop"]
+mobile = ["dioxus/mobile"]
+# UI preview only: pretends to connect, routes nothing.
+demo = []
+# Bake sidecar/tor-bundle.tar.gz (Tor Expert Bundle, CI downloads it) into the executable;
+# it is unpacked on first run, so AppImage / exe stay single files.
+embed-tor = []
+# Bake the elevated TUN helper (helper/ crate, built by CI -> sidecar/opera-vpn-helper.bin; on Windows
+# also sidecar/wintun.dll) into the executable. Without it the helper is looked up next to the exe.
+embed-helper = []
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

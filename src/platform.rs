@@ -1,0 +1,184 @@
+//! Opening external links (Telegram / GitHub) with the OS default handler.
+
+#[cfg(not(target_os = "android"))]
+pub fn open_url(url: &str) {
+    let _ = open::that(url);
+}
+
+#[cfg(target_os = "android")]
+pub fn open_url(url: &str) {
+    let _ = android_open(url);
+}
+
+#[cfg(target_os = "android")]
+fn android_open(url: &str) -> jni::errors::Result<()> {
+    use jni::{
+        objects::{JObject, JValue},
+        JavaVM,
+    };
+    let ctx = ndk_context::android_context();
+    let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }?;
+    let mut env = vm.attach_current_thread()?;
+    let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
+
+    let jurl = env.new_string(url)?;
+    let uri = env
+        .call_static_method(
+            "android/net/Uri",
+            "parse",
+            "(Ljava/lang/String;)Landroid/net/Uri;",
+            &[JValue::Object(&jurl)],
+        )?
+        .l()?;
+    let action = env.new_string("android.intent.action.VIEW")?;
+    let intent = env.new_object(
+        "android/content/Intent",
+        "(Ljava/lang/String;Landroid/net/Uri;)V",
+        &[JValue::Object(&action), JValue::Object(&uri)],
+    )?;
+    // FLAG_ACTIVITY_NEW_TASK: safe whether the context is an Activity or the Application.
+    env.call_method(
+        &intent,
+        "addFlags",
+        "(I)Landroid/content/Intent;",
+        &[JValue::Int(0x1000_0000)],
+    )?;
+    env.call_method(
+        &activity,
+        "startActivity",
+        "(Landroid/content/Intent;)V",
+        &[JValue::Object(&intent)],
+    )?;
+    Ok(())
+}
+
+/// Android bridge: app directories and the VpnService (android/OperaVpn.kt, package dev.dioxus.main).
+#[cfg(target_os = "android")]
+pub mod android {
+    use jni::{
+        objects::{JClass, JObject, JString, JValue},
+        JNIEnv, JavaVM,
+    };
+    use std::{path::PathBuf, sync::OnceLock};
+
+    const CLASS: &str = "dev.dioxus.main.OperaVpn";
+
+    /// Runs `f` on a JNI-attached thread with the activity. A pending Java exception is cleared on error.
+    fn with_env<R>(f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<R>) -> Result<R, String> {
+        let ctx = ndk_context::android_context();
+        let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }.map_err(|e| e.to_string())?;
+        let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+        let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
+        let r = f(&mut env, &activity);
+        if r.is_err() {
+            let _ = env.exception_clear();
+        }
+        r.map_err(|e| e.to_string())
+    }
+
+    /// App classes are not visible to `FindClass` from a native thread; go through the activity's loader.
+    fn app_class<'a>(env: &mut JNIEnv<'a>, activity: &JObject) -> jni::errors::Result<JClass<'a>> {
+        let loader = env
+            .call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+            .l()?;
+        let name = env.new_string(CLASS)?;
+        let cls = env
+            .call_method(
+                &loader,
+                "loadClass",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[JValue::Object(&name)],
+            )?
+            .l()?;
+        Ok(JClass::from(cls))
+    }
+
+    static DIRS: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
+
+    fn dirs() -> Option<&'static (PathBuf, PathBuf)> {
+        DIRS.get_or_init(|| {
+            with_env(|env, act| {
+                let f = env.call_method(act, "getFilesDir", "()Ljava/io/File;", &[])?.l()?;
+                let p = env
+                    .call_method(&f, "getAbsolutePath", "()Ljava/lang/String;", &[])?
+                    .l()?;
+                let files: String = env.get_string(&JString::from(p))?.into();
+                let ai = env
+                    .call_method(act, "getApplicationInfo", "()Landroid/content/pm/ApplicationInfo;", &[])?
+                    .l()?;
+                let n = env.get_field(&ai, "nativeLibraryDir", "Ljava/lang/String;")?.l()?;
+                let native: String = env.get_string(&JString::from(n))?.into();
+                Ok((PathBuf::from(files), PathBuf::from(native)))
+            })
+            .ok()
+        })
+        .as_ref()
+    }
+
+    /// `Context.getFilesDir()`: where we keep Tor's data.
+    pub fn files_dir() -> Option<PathBuf> {
+        dirs().map(|d| d.0.clone())
+    }
+
+    /// `ApplicationInfo.nativeLibraryDir`: libTor.so, libLyrebird.so, ... live here and can be exec'd.
+    pub fn native_lib_dir() -> Option<PathBuf> {
+        dirs().map(|d| d.1.clone())
+    }
+
+    pub fn vpn_needs_permission() -> Result<bool, String> {
+        with_env(|env, act| {
+            let cls = app_class(env, act)?;
+            env.call_static_method(&cls, "needsPermission", "(Landroid/content/Context;)Z", &[JValue::Object(act)])?
+                .z()
+        })
+    }
+
+    pub fn vpn_request_permission() -> Result<(), String> {
+        with_env(|env, act| {
+            let cls = app_class(env, act)?;
+            env.call_static_method(&cls, "requestPermission", "(Landroid/content/Context;)V", &[JValue::Object(act)])?
+                .v()
+        })
+    }
+
+    /// 0 = still waiting for the dialog, 1 = granted, -1 = denied.
+    pub fn vpn_permission_state() -> Result<i32, String> {
+        with_env(|env, act| {
+            let cls = app_class(env, act)?;
+            env.call_static_method(&cls, "permissionState", "()I", &[])?.i()
+        })
+    }
+
+    pub fn vpn_start() -> Result<(), String> {
+        with_env(|env, act| {
+            let cls = app_class(env, act)?;
+            env.call_static_method(&cls, "start", "(Landroid/content/Context;)V", &[JValue::Object(act)])?
+                .v()
+        })
+    }
+
+    pub fn vpn_stop() -> Result<(), String> {
+        with_env(|env, act| {
+            let cls = app_class(env, act)?;
+            env.call_static_method(&cls, "stop", "(Landroid/content/Context;)V", &[JValue::Object(act)])?
+                .v()
+        })
+    }
+
+    /// The TUN file descriptor, or -1 while the interface isn't up.
+    pub fn vpn_fd() -> Result<i32, String> {
+        with_env(|env, act| {
+            let cls = app_class(env, act)?;
+            env.call_static_method(&cls, "fd", "()I", &[])?.i()
+        })
+    }
+
+    pub fn vpn_error() -> Result<String, String> {
+        with_env(|env, act| {
+            let cls = app_class(env, act)?;
+            let s = env.call_static_method(&cls, "error", "()Ljava/lang/String;", &[])?.l()?;
+            let out: String = env.get_string(&JString::from(s))?.into();
+            Ok(out)
+        })
+    }
+}
