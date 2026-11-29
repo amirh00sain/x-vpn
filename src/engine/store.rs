@@ -39,7 +39,7 @@ pub struct Store {
 
 impl Store {
     pub fn open() -> Self {
-        let root = base().join("opera-vpn");
+        let root = base().join("x-vpn");
         let _ = std::fs::create_dir_all(root.join("data"));
         Self { root }
     }

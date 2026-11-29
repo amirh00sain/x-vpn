@@ -1,4 +1,4 @@
-//! Android: the VpnService (android/OperaVpn.kt) only creates the TUN interface. Its file descriptor is
+//! Android: the VpnService (android/XVpn.kt) only creates the TUN interface. Its file descriptor is
 //! handed to tun2proxy here, which forwards TCP to the SOCKS5 listener Tor opened on 127.0.0.1 and
 //! answers DNS itself (virtual DNS), so names are resolved by the Tor exit. No system proxy is touched:
 //! the proxy only listens.
@@ -16,7 +16,7 @@ pub struct Handle {
 /// Must run inside a tokio runtime. `fd` stays owned by the VpnService (`close-fd-on-drop false`).
 pub fn start(fd: i32, socks_port: u16) -> Result<Handle, String> {
     let argv: Vec<String> = vec![
-        "opera-vpn".into(),
+        "x-vpn".into(),
         "--proxy".into(),
         format!("socks5://127.0.0.1:{socks_port}"),
         "--dns".into(),

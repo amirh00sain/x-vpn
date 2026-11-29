@@ -1,5 +1,5 @@
 //! Runs as root / administrator. Started by the app with
-//!   opera-vpn-helper --control 127.0.0.1:PORT --token HEX --socks PORT [--bypass CIDR]...
+//!   x-vpn-helper --control 127.0.0.1:PORT --token HEX --socks PORT [--bypass CIDR]...
 //!
 //! Protocol over the loopback control socket (one line each):
 //!   helper -> app: `HELLO <token>`, then `READY` | `ERR <msg>`, later `DEAD` if tun2proxy ends by itself,
@@ -131,14 +131,14 @@ async fn run(o: Opts) -> i32 {
     }
 
     let mut argv: Vec<String> = vec![
-        "opera-vpn-helper".into(),
+        "x-vpn-helper".into(),
         "--proxy".into(),
         format!("socks5://127.0.0.1:{}", o.socks),
         "--dns".into(),
         "virtual".into(),
         "--setup".into(),
         "--tun".into(),
-        "operavpn0".into(),
+        "xvpn0".into(),
         "--verbosity".into(),
         "warn".into(),
     ];

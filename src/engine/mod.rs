@@ -93,7 +93,7 @@ fn rt() -> &'static tokio::runtime::Runtime {
             // tun2proxy forwards ALL the device's traffic on this runtime (Android), next to Tor's control
             // connections and the bridge tests: two threads were a throughput bottleneck.
             .worker_threads(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(4, 8))
-            .thread_name("opera-engine")
+            .thread_name("x-vpn-engine")
             .enable_all()
             .build()
             .expect("tokio runtime")

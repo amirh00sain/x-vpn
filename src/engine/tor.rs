@@ -88,11 +88,11 @@ fn exe(name: &str) -> String {
     if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }
 }
 
-/// Places a Tor Expert Bundle may live: `$OPERA_VPN_TOR_DIR`, the unpacked embedded bundle,
+/// Places a Tor Expert Bundle may live: `$X_VPN_TOR_DIR`, the unpacked embedded bundle,
 /// the folder of the executable.
 pub fn roots(extra: Option<&Path>) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = Vec::new();
-    if let Ok(d) = std::env::var("OPERA_VPN_TOR_DIR") {
+    if let Ok(d) = std::env::var("X_VPN_TOR_DIR") {
         v.push(PathBuf::from(d));
     }
     #[cfg(target_os = "android")]
@@ -127,7 +127,7 @@ fn find(names: &[&str], extra: Option<&Path>) -> Option<PathBuf> {
 pub fn find_paths(extra: Option<&Path>) -> Result<Paths, String> {
     // The second name of each pair is how the binary is packaged inside an Android APK (lib/<abi>/lib*.so).
     let tor = find(&["tor", "libTor.so"], extra).ok_or_else(|| {
-        "Can't find the tor binary (build with --features embed-tor, or set OPERA_VPN_TOR_DIR)".to_string()
+        "Can't find the tor binary (build with --features embed-tor, or set X_VPN_TOR_DIR)".to_string()
     })?;
     let lyrebird = find(&["lyrebird", "obfs4proxy", "libLyrebird.so"], extra);
     let snowflake = find(&["snowflake-client", "libSnowflake.so"], extra).or_else(|| lyrebird.clone());

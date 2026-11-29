@@ -52,7 +52,7 @@ fn android_open(url: &str) -> jni::errors::Result<()> {
     Ok(())
 }
 
-/// Android bridge: app directories and the VpnService (android/OperaVpn.kt, package dev.dioxus.main).
+/// Android bridge: app directories and the VpnService (android/XVpn.kt, package dev.dioxus.main).
 #[cfg(target_os = "android")]
 pub mod android {
     use jni::{
@@ -61,7 +61,7 @@ pub mod android {
     };
     use std::{path::PathBuf, sync::OnceLock};
 
-    const CLASS: &str = "dev.dioxus.main.OperaVpn";
+    const CLASS: &str = "dev.dioxus.main.XVpn";
 
     /// Runs `f` on a JNI-attached thread with the activity. A pending Java exception is cleared on error.
     fn with_env<R>(f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<R>) -> Result<R, String> {
@@ -173,7 +173,7 @@ pub mod android {
         })
     }
 
-    /// HTTPS GET done by the Kotlin side (`OperaVpn.httpGet`); `socks_port` routes it through Tor's SOCKS5
+    /// HTTPS GET done by the Kotlin side (`XVpn.httpGet`); `socks_port` routes it through Tor's SOCKS5
     /// listener. Blocking: call it from `spawn_blocking`. Returns the body (an error string if it failed).
     pub fn http_get(url: &str, socks_port: Option<u16>, timeout_ms: i32) -> Result<String, String> {
         with_env(|env, act| {

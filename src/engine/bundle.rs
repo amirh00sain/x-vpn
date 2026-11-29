@@ -13,7 +13,7 @@ static BUNDLE: &[u8] = include_bytes!("../../sidecar/tor-bundle.tar.gz");
 fn unpack_base(store_root: &Path) -> PathBuf {
     #[cfg(windows)]
     if let Some(pd) = std::env::var_os("ProgramData") {
-        return PathBuf::from(pd).join("opera-vpn");
+        return PathBuf::from(pd).join("x-vpn");
     }
     store_root.to_path_buf()
 }

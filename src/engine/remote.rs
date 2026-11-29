@@ -4,7 +4,7 @@
 //! on your network, a refresh runs through Tor right after a successful connection. The result is cached in
 //! `remote_cache.txt` and tested with a real handshake on the next connect (see ptprobe.rs).
 //!
-//! Add your own sources, one https URL per line, to `<config>/opera-vpn/sources.txt`.
+//! Add your own sources, one https URL per line, to `<config>/x-vpn/sources.txt`.
 //! Scraped lists are full of dead and junk entries (private IPs, 8.8.8.8, ...): `Bridge::sane()` drops those.
 
 use super::{bridges::Bridge, store::Store};
@@ -43,7 +43,7 @@ async fn get(url: &str, socks: Option<u16>, limit: Duration) -> Result<String, S
     r.text().await.map_err(|e| e.to_string())
 }
 
-/// Android has no HTTPS stack in the Rust build; the Kotlin side (OperaVpn.httpGet) does the request.
+/// Android has no HTTPS stack in the Rust build; the Kotlin side (XVpn.httpGet) does the request.
 #[cfg(target_os = "android")]
 async fn get(url: &str, socks: Option<u16>, limit: Duration) -> Result<String, String> {
     let url = url.to_string();

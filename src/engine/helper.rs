@@ -8,7 +8,7 @@ use std::{
 use tokio::process::{Child, Command};
 
 #[cfg(feature = "embed-helper")]
-static HELPER: &[u8] = include_bytes!("../../sidecar/opera-vpn-helper.bin");
+static HELPER: &[u8] = include_bytes!("../../sidecar/x-vpn-helper.bin");
 #[cfg(all(feature = "embed-helper", windows))]
 static WINTUN: &[u8] = include_bytes!("../../sidecar/wintun.dll");
 
@@ -28,7 +28,7 @@ fn fnv(bytes: &[u8]) -> u64 {
 fn stage_dir(store_root: &Path) -> PathBuf {
     #[cfg(windows)]
     if let Some(pd) = std::env::var_os("ProgramData") {
-        return PathBuf::from(pd).join("opera-vpn").join("helper");
+        return PathBuf::from(pd).join("x-vpn").join("helper");
     }
     store_root.join("helper")
 }
@@ -38,14 +38,14 @@ fn stage_dir(store_root: &Path) -> PathBuf {
 pub fn locate(store_root: &Path) -> Result<PathBuf, String> {
     let dir = stage_dir(store_root);
     let ext = if cfg!(windows) { ".exe" } else { "" };
-    let path = dir.join(format!("opera-vpn-helper-{:016x}{ext}", fnv(HELPER)));
+    let path = dir.join(format!("x-vpn-helper-{:016x}{ext}", fnv(HELPER)));
     if path.is_file() {
         return Ok(path);
     }
     let e = |x: std::io::Error| format!("Can't unpack the TUN helper ({x})");
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for f in rd.flatten() {
-            if f.file_name().to_string_lossy().starts_with("opera-vpn-helper-") {
+            if f.file_name().to_string_lossy().starts_with("x-vpn-helper-") {
                 let _ = std::fs::remove_file(f.path()); // older builds
             }
         }
@@ -62,21 +62,21 @@ pub fn locate(store_root: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Without `embed-helper`: `$OPERA_VPN_HELPER`, or `opera-vpn-helper` next to the executable.
+/// Without `embed-helper`: `$X_VPN_HELPER`, or `x-vpn-helper` next to the executable.
 #[cfg(not(feature = "embed-helper"))]
 pub fn locate(_store_root: &Path) -> Result<PathBuf, String> {
-    if let Some(p) = std::env::var_os("OPERA_VPN_HELPER") {
+    if let Some(p) = std::env::var_os("X_VPN_HELPER") {
         let p = PathBuf::from(p);
         if p.is_file() {
             return Ok(p);
         }
     }
-    let name = if cfg!(windows) { "opera-vpn-helper.exe" } else { "opera-vpn-helper" };
+    let name = if cfg!(windows) { "x-vpn-helper.exe" } else { "x-vpn-helper" };
     std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(|d| d.join(name)))
         .filter(|p| p.is_file())
-        .ok_or_else(|| "Can't find the TUN helper (build with --features embed-helper, or set OPERA_VPN_HELPER)".to_string())
+        .ok_or_else(|| "Can't find the TUN helper (build with --features embed-helper, or set X_VPN_HELPER)".to_string())
 }
 
 /// Linux: copy the helper to a root-owned directory (if it changed) and exec it from there, so what runs
@@ -84,7 +84,7 @@ pub fn locate(_store_root: &Path) -> Result<PathBuf, String> {
 #[cfg(unix)]
 const INSTALL_AND_RUN: &str = r#"set -e
 src="$1"; shift
-d=/usr/local/lib/opera-vpn
+d=/usr/local/lib/x-vpn
 dst="$d/$(basename "$src")"
 if [ ! -x "$dst" ] || ! cmp -s "$src" "$dst"; then
   mkdir -p "$d"

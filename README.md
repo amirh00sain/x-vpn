@@ -40,14 +40,14 @@ on disconnect and after a crash (`recover()` at startup). `.ir` bypass works her
 1. connect as usual (Tor up, verified), without any tunnel yet;
 2. work out Tor's own addresses: bridge IP / webtunnel+meek hosts, or the entry guards (ControlPort) when direct;
 3. start the helper elevated (Linux: `pkexec`, the helper is first copied to root-owned
-   `/usr/local/lib/opera-vpn/`; Windows: UAC through PowerShell). It calls back over a loopback socket with a token;
+   `/usr/local/lib/x-vpn/`; Windows: UAC through PowerShell). It calls back over a loopback socket with a token;
 4. it creates the TUN device, routes everything into it except those addresses, and answers DNS with tun2proxy's
    virtual DNS (names are resolved by the Tor exit, no DNS leak);
 5. the app tests the tunnel end to end (`check.torproject.org` by name must say `IsTor:true`), else it tears down.
 
 Closing the control socket (disconnect, or the app crashing) makes the helper restore routes/DNS and exit.
 
-**Android** - `VpnService` (`android/OperaVpn.kt`) only creates the TUN interface; the whole app is excluded from
+**Android** - `VpnService` (`android/XVpn.kt`) only creates the TUN interface; the whole app is excluded from
 the VPN (`addDisallowedApplication`), so Tor and its transports keep their own path. The fd goes to tun2proxy in the
 app process, which forwards to Tor's SOCKS5 listener. No system proxy is set anywhere: the proxy only listens.
 `libTor.so`, `libLyrebird.so`, ... are injected into the APK by CI (`lib/<abi>/`) and executed from
@@ -75,15 +75,15 @@ embeds it. Checksums/signatures of that download are **not** verified yet. Local
 
 ```bash
 # desktop with TUN: cargo build --release --manifest-path helper/Cargo.toml, then run with
-# OPERA_VPN_HELPER=helper/target/release/opera-vpn-helper (or copy it next to the exe)
+# X_VPN_HELPER=helper/target/release/x-vpn-helper (or copy it next to the exe)
 cargo install dioxus-cli --version 0.7.10 --locked
 dx serve --platform desktop --features demo        # UI preview, routes nothing
 # real engine, without embedding: put the unpacked bundle somewhere and
-OPERA_VPN_TOR_DIR=/path/to/bundle dx serve --platform desktop
+X_VPN_TOR_DIR=/path/to/bundle dx serve --platform desktop
 # embedding: save the .tar.gz as sidecar/tor-bundle.tar.gz, then add --features embed-tor
 ```
 
-Your own bridges: `<config>/opera-vpn/bridges.txt`, one per line (from bridges.torproject.org, Tor Browser, Orbot).
+Your own bridges: `<config>/x-vpn/bridges.txt`, one per line (from bridges.torproject.org, Tor Browser, Orbot).
 
 ## Not done
 
@@ -103,7 +103,7 @@ src/engine/tun.rs      desktop TUN: bypass list, helper control socket, end-to-e
 src/engine/helper.rs   stage + elevate the helper (pkexec / UAC)
 src/engine/tun_android.rs  TUN fd -> tun2proxy
 helper/                elevated tun2proxy runner (own crate, embedded by CI)
-android/OperaVpn.kt    VpnService + consent activity; build.rs injects it into dx's Gradle project
+android/XVpn.kt    VpnService + consent activity; build.rs injects it into dx's Gradle project
 src/engine/tor.rs      find binaries, torrc, spawn tor, bootstrap %, ControlPort NEWNYM
 src/engine/bundle.rs   unpack embedded Expert Bundle, read pt_config.json bridges
 src/engine/moat.rs     circumvention API client (direct or via Tor)

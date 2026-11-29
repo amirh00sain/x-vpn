@@ -1,5 +1,5 @@
 [package]
-name = "opera-vpn"
+name = "x-vpn"
 version = "0.1.0"
 edition = "2021"
 description = "One-button Tor client (Dioxus)"
@@ -32,7 +32,7 @@ demo = []
 # Bake sidecar/tor-bundle.tar.gz (Tor Expert Bundle, CI downloads it) into the executable;
 # it is unpacked on first run, so AppImage / exe stay single files.
 embed-tor = []
-# Bake the elevated TUN helper (helper/ crate, built by CI -> sidecar/opera-vpn-helper.bin; on Windows
+# Bake the elevated TUN helper (helper/ crate, built by CI -> sidecar/x-vpn-helper.bin; on Windows
 # also sidecar/wintun.dll) into the executable. Without it the helper is looked up next to the exe.
 embed-helper = []
 
