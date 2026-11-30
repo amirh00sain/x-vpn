@@ -97,20 +97,252 @@ fn split_url(url: &str) -> Result<(String, String, u16), String> {
     Ok((format!("/{path}"), host.to_string(), 443))
 }
 
-/// One POST to a JSON endpoint of `host`, with an optional `Authorization` header (Bearer or Hawk).
-/// `path` is the full path including `/v1`. `upstream`: a local Tor SOCKS port to dial through.
-async fn post_to(host: &str, path: &str, body: &Value, auth: Option<&str>, upstream: Option<u16>) -> Result<(u16, Value), String> {
-    let body_str = body.to_string();
+/// What Firefox's built-in VPN sends. Fastly's bot filter in front of FxA answers HTTP 406 to requests without a
+/// browser-looking User-Agent, and (seen live) to ones that offer only gzip; `identity` keeps the body readable.
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
+
+/// Cookies earned by solving Fastly's client challenge (`/_fs-ch-…`). They are valid for `*.firefox.com`, so one
+/// jar serves the auth server, the OAuth server and the site. Process-wide on purpose: the cookie is bound to the
+/// exit IP that solved it, and every FxA call of this process leaves through the same route.
+static JAR: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+/// Only one solve at a time (two would overwrite each other's cookies).
+static SOLVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn jar_header() -> Option<String> {
+    let g = JAR.lock().ok()?;
+    if g.is_empty() {
+        return None;
+    }
+    Some(g.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; "))
+}
+
+fn jar_store(resp: &tls::Resp) {
+    let Ok(mut g) = JAR.lock() else { return };
+    for sc in resp.headers_all("set-cookie") {
+        let pair = sc.split(';').next().unwrap_or("");
+        if let Some((k, v)) = pair.split_once('=') {
+            let (k, v) = (k.trim().to_string(), v.trim().to_string());
+            if k.is_empty() {
+                continue;
+            }
+            g.retain(|(n, _)| *n != k);
+            if !v.is_empty() {
+                g.push((k, v));
+            }
+        }
+    }
+}
+
+/// One request to `host` over TLS (optionally through a local SOCKS port), with browser-like headers and the
+/// challenge cookies. Returns the raw response.
+async fn request(host: &str, method: &str, path: &str, extra: &[(&str, String)], body: &[u8], upstream: Option<u16>) -> Result<tls::Resp, String> {
     let secs = if upstream.is_some() { 30 } else { 20 };
     let addr = resolve(host, upstream).await?;
     let mut s = tls::connect_via(upstream, addr, tls::std_config(), name(host)?, secs).await?;
-    let mut headers: Vec<(&str, String)> = vec![("Content-Type", "application/json".into())];
-    if let Some(a) = auth {
-        headers.push(("Authorization", a.to_string()));
+    let mut headers: Vec<(&str, String)> = vec![
+        ("User-Agent", UA.into()),
+        ("Accept", "*/*".into()),
+        ("Accept-Language", "en-US,en;q=0.5".into()),
+        ("Accept-Encoding", "identity".into()),
+    ];
+    if let Some(c) = jar_header() {
+        headers.push(("Cookie", c));
     }
-    let resp = tls::http(&mut s, host, "POST", path, &headers, body_str.as_bytes()).await?;
-    let v: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
-    Ok((resp.status, v))
+    for (k, v) in extra {
+        headers.retain(|(n, _)| !n.eq_ignore_ascii_case(k));
+        headers.push((*k, v.clone()));
+    }
+    let r = tls::http(&mut s, host, method, path, &headers, body).await?;
+    jar_store(&r);
+    Ok(r)
+}
+
+fn is_challenge(body: &[u8]) -> bool {
+    let t = String::from_utf8_lossy(body);
+    t.contains("/_fs-ch-") && t.contains("Client Challenge")
+}
+
+/// One POST to a JSON endpoint of `host`, with an optional `Authorization` header (Bearer or Hawk).
+/// `path` is the full path including `/v1`. `upstream`: a local Tor SOCKS port to dial through.
+/// If Fastly answers with its client challenge (HTTP 406 / a challenge page) the challenge is solved once and the
+/// request is repeated.
+async fn post_to(host: &str, path: &str, body: &Value, auth: Option<&str>, upstream: Option<u16>) -> Result<(u16, Value), String> {
+    let body_str = body.to_string();
+    let mut extra: Vec<(&str, String)> = vec![("Content-Type", "application/json".into())];
+    if let Some(a) = auth {
+        extra.push(("Authorization", a.to_string()));
+    }
+    let mut solved = false;
+    loop {
+        let resp = request(host, "POST", path, &extra, body_str.as_bytes(), upstream).await?;
+        if (resp.status == 406 || is_challenge(&resp.body)) && !solved {
+            solved = true;
+            solve_challenge(upstream).await.map_err(|e| format!("Mozilla's anti-bot check (HTTP {}) was not passed: {e}", resp.status))?;
+            continue;
+        }
+        let v: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+        return Ok((resp.status, v));
+    }
+}
+
+// ---------------------------------------------------------------- Fastly client challenge
+// Mozilla's FxA sits behind Fastly's "Client Challenge". It hands out a few tasks (proof of work, a private access
+// token that a non-browser can't mint, browser metrics); the PoW + "no PAT" fallback is solvable without a browser.
+// An image CAPTCHA is not solvable here and is reported as such.
+
+const POW_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+fn pct(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// `/_fs-ch-xxxx` in a challenge page.
+fn challenge_prefix(page: &str) -> Option<String> {
+    let i = page.find("/_fs-ch-")?;
+    let rest = &page[i..];
+    let n = rest[8..].find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(rest.len() - 8);
+    Some(rest[..8 + n].to_string())
+}
+
+/// Reads one JSON value off the front of `s`, returns it and what follows.
+fn take_json(s: &str) -> Option<(Value, &str)> {
+    let mut it = serde_json::Deserializer::from_str(s).into_iter::<Value>();
+    let v = it.next()?.ok()?;
+    let used = it.byte_offset();
+    Some((v, s[used..].trim_start()))
+}
+
+/// The last `init([ …challenges… ], "token", "/_fs-ch-…")` call of the challenge script. The script is never run.
+fn parse_challenge_init(script: &str, prefix: &str) -> Option<(Vec<Value>, String)> {
+    let mut starts: Vec<usize> = Vec::new();
+    let mut from = 0;
+    while let Some(i) = script[from..].find("init(") {
+        let at = from + i + 5;
+        let rest = script[at..].trim_start();
+        if rest.starts_with('[') {
+            starts.push(script.len() - rest.len());
+        }
+        from = at;
+    }
+    for &st in starts.iter().rev() {
+        let Some((chs, rest)) = take_json(&script[st..]) else { continue };
+        let Some(rest) = rest.strip_prefix(',') else { continue };
+        let Some((tok, rest)) = take_json(rest.trim_start()) else { continue };
+        let Some(rest) = rest.strip_prefix(',') else { continue };
+        let Some((pre, _)) = take_json(rest.trim_start()) else { continue };
+        if pre.as_str() != Some(prefix) {
+            continue;
+        }
+        let (Some(arr), Some(tok)) = (chs.as_array(), tok.as_str()) else { continue };
+        if arr.is_empty() || tok.is_empty() || arr.iter().any(|c| c["ty"].as_str().unwrap_or("").is_empty()) {
+            continue;
+        }
+        return Some((arr.clone(), tok.to_string()));
+    }
+    None
+}
+
+fn solve_pow(base: &str, target_hex: &str) -> Option<String> {
+    use sha2::Digest;
+    let target: Vec<u8> = (0..target_hex.len()).step_by(2).map(|i| u8::from_str_radix(target_hex.get(i..i + 2)?, 16).ok()).collect::<Option<Vec<u8>>>()?;
+    if target.len() != 32 {
+        return None;
+    }
+    let mut buf = base.as_bytes().to_vec();
+    buf.extend_from_slice(b"..");
+    let n = buf.len();
+    for &a in POW_ALPHABET {
+        for &b in POW_ALPHABET {
+            buf[n - 2] = a;
+            buf[n - 1] = b;
+            if sha2::Sha256::digest(&buf).as_slice() == target.as_slice() {
+                return Some(String::from_utf8_lossy(&buf[n - 2..]).into_owned());
+            }
+        }
+    }
+    None
+}
+
+async fn answer_challenge(host: &str, prefix: &str, token: &str, ch: &Value, upstream: Option<u16>) -> Result<Value, String> {
+    let d = &ch["data"];
+    match ch["ty"].as_str().unwrap_or("") {
+        "pow" => {
+            let base = d["base"].as_str().unwrap_or("");
+            let ans = solve_pow(base, d["hash"].as_str().unwrap_or("")).ok_or("no proof-of-work solution")?;
+            Ok(serde_json::json!({ "ty": "pow", "base": base, "answer": ans, "hmac": d["hmac"], "expires": d["expires"] }))
+        }
+        "pat" => {
+            let path = format!("{prefix}/pat?token={}", pct(token));
+            let h = [("Accept", "text/plain".to_string()), ("Content-Type", "application/json".to_string()), ("Origin", format!("https://{host}"))];
+            let r = request(host, "POST", &path, &h, &[], upstream).await?;
+            // 400 / 401: this client can't mint a Private Access Token; an empty answer makes Fastly fall back to PoW.
+            let auth = if r.status == 200 { serde_json::from_slice::<Value>(&r.body).ok().and_then(|v| v["auth"].as_str().map(String::from)).unwrap_or_default() } else if r.status == 400 || r.status == 401 { String::new() } else { return Err(format!("PAT request: HTTP {}", r.status)) };
+            Ok(serde_json::json!({ "ty": "pat", "auth": auth }))
+        }
+        "clientmetrics" => Ok(serde_json::json!({
+            "ty": "clientmetrics", "webdriver": false,
+            "bot_detection_result": { "bot_detected": false, "bot_kind": null },
+            "browser_metrics": { "client_data": "{}", "error_trace": null },
+            "detector_results": {}, "v": 2
+        })),
+        "captcha" => Err("Fastly asks for an image CAPTCHA, which can't be answered here: sign in from another network or a browser first".into()),
+        other => Err(format!("unsupported challenge type {other:?}")),
+    }
+}
+
+async fn solve_on(host: &str, upstream: Option<u16>) -> Result<(), String> {
+    let page = request(host, "GET", "/", &[("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".into())], &[], upstream).await?;
+    let page = String::from_utf8_lossy(&page.body).into_owned();
+    if !(page.contains("/_fs-ch-") && page.contains("Client Challenge")) {
+        return Err("no challenge page".into());
+    }
+    let prefix = challenge_prefix(&page).ok_or("challenge asset prefix not found")?;
+    let sc = request(host, "GET", &format!("{prefix}/script.js?reload=true"), &[], &[], upstream).await?;
+    if sc.status != 200 {
+        return Err(format!("challenge script: HTTP {}", sc.status));
+    }
+    let script = String::from_utf8_lossy(&sc.body).into_owned();
+    let (mut chs, mut token) = parse_challenge_init(&script, &prefix).ok_or("challenge init call not found in script")?;
+    for _round in 0..8 {
+        let mut answers = Vec::new();
+        for ch in &chs {
+            answers.push(answer_challenge(host, &prefix, &token, ch, upstream).await?);
+        }
+        let body = serde_json::json!({ "token": token, "data": answers }).to_string();
+        let h = [("Content-Type", "application/json".to_string()), ("Accept", "application/json".to_string()), ("Origin", format!("https://{host}"))];
+        let r = request(host, "POST", &format!("{prefix}/fst-post-back"), &h, body.as_bytes(), upstream).await?;
+        if r.status != 200 {
+            return Err(format!("challenge post-back: HTTP {}", r.status));
+        }
+        let v: Value = serde_json::from_slice(&r.body).map_err(|e| format!("post-back answer: {e}"))?;
+        if v["status"].as_str() == Some("success") {
+            let again = request(host, "GET", "/", &[("Accept", "text/html".into())], &[], upstream).await?;
+            return if is_challenge(&again.body) { Err("the challenge cookie was not accepted (exit address changed?)".into()) } else { Ok(()) };
+        }
+        match (v["ch"].as_array(), v["tok"].as_str()) {
+            (Some(c), Some(t)) if !c.is_empty() && !t.is_empty() => {
+                chs = c.clone();
+                token = t.to_string();
+            }
+            _ => return Err("challenge post-back has no next round".into()),
+        }
+    }
+    Err("the challenge did not finish in 8 rounds".into())
+}
+
+/// Solves Fastly's client challenge against the API host first, then the site host (the cookie is `Domain=firefox.com`,
+/// and the API host often serves no challenge page at all).
+async fn solve_challenge(upstream: Option<u16>) -> Result<(), String> {
+    let _one = SOLVE.lock().await;
+    let mut last = String::from("no challenge page");
+    for host in [FXA_HOST, "accounts.firefox.com"] {
+        match tokio::time::timeout(std::time::Duration::from_secs(60), solve_on(host, upstream)).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => last = e,
+            Err(_) => last = "timed out".into(),
+        }
+    }
+    Err(last)
 }
 
 /// One POST to an FxA auth-server endpoint. `path` is relative to `/v1` (e.g. `/account/login`): the `/v1` prefix
@@ -153,7 +385,8 @@ fn name(host: &str) -> Result<rustls::pki_types::ServerName<'static>, String> {
 fn api_err(status: u16, v: &Value) -> String {
     let errno = v.get("errno").and_then(Value::as_i64).unwrap_or(0);
     let message = v.get("message").and_then(Value::as_str).unwrap_or("");
-    format!("FxA error (HTTP {status}, errno {errno}): {message}")
+    let hint = if status == 406 && errno == 0 { " — Mozilla's anti-bot filter refused the request" } else { "" };
+    format!("FxA error (HTTP {status}, errno {errno}): {message}{hint}")
 }
 
 pub struct LoginResult {
@@ -249,10 +482,22 @@ pub async fn refresh_token(refresh_token: &str, upstream: Option<u16>) -> Result
         "refresh_token": refresh_token,
         "scope": SCOPE,
     });
-    // Firefox's OAuth server first; if it can't be reached or doesn't take it, the auth server's own /v1/oauth/token.
+    // Firefox's OAuth server first. Only if that one can't be reached or refuses does the auth server's own
+    // /v1/oauth/token get a try; that route wants a session HAWK, so its "401 errno 110 invalid token in request
+    // signature" says nothing about the real problem. The first error is the one worth showing.
     let (status, v) = match post_to(OAUTH_HOST, "/v1/token", &body, None, upstream).await {
         Ok((200, v)) => (200, v),
-        _ => post("/oauth/token", &body, None, upstream).await?,
+        first => {
+            let first_err = match &first {
+                Ok((s, v)) => api_err(*s, v),
+                Err(e) => e.clone(),
+            };
+            match post("/oauth/token", &body, None, upstream).await {
+                Ok((200, v)) => (200, v),
+                Ok((s, v)) if s != 401 && s != 406 => return Err(api_err(s, &v)),
+                _ => return Err(first_err),
+            }
+        }
     };
     if status != 200 {
         return Err(api_err(status, &v));

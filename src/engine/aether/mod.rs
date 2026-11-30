@@ -248,19 +248,38 @@ impl Proc {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    /// The most useful recent line: the last `[-]` / error line, else the last line.
+    /// The most useful recent line: the last `[-]` / error line, else the last line. Aether's own wrapper message
+    /// ("psiphon stopped before it was ready") hides why the tunnel core died, so the latest line that came from the
+    /// core itself is appended to it.
     fn problem(&self) -> String {
         let g = match self.log.lock() {
             Ok(g) => g,
             Err(_) => return "stopped".into(),
         };
+        let short = |l: &str| -> String {
+            let t = l.split(']').last().unwrap_or(l).trim();
+            if t.chars().count() > 160 { format!("{}…", t.chars().take(160).collect::<String>()) } else { t.to_string() }
+        };
         let pick = g.iter().rev().find(|l| l.contains("[-]") || l.contains("Error") || l.contains("ERROR")).or_else(|| g.back());
-        match pick {
-            Some(l) => {
-                let t = l.split(']').last().unwrap_or(l).trim();
-                if t.chars().count() > 160 { format!("{}…", t.chars().take(160).collect::<String>()) } else { t.to_string() }
+        let Some(l) = pick else { return "stopped without output".into() };
+        let mut out = short(l);
+        if l.contains("stopped before") {
+            let cause = g.iter().rev().filter(|x| *x != l).find(|x| {
+                let lc = x.to_ascii_lowercase();
+                lc.contains("psiphon") || lc.contains("notice") || lc.contains("tunnel") || lc.contains("fail") || lc.contains("refused") || lc.contains("denied")
+            });
+            if let Some(c) = cause {
+                out = format!("{out}; before that: {}", short(c));
             }
-            None => "stopped without output".into(),
+        }
+        out
+    }
+
+    /// Writes the child's recent output next to its config (`aether/last-run.log`) so a failure can be read in full.
+    fn dump(&self, store: &Store) {
+        if let Ok(g) = self.log.lock() {
+            let body = g.iter().cloned().collect::<Vec<_>>().join("\n");
+            let _ = std::fs::write(dir(store).join("last-run.log"), body);
         }
     }
 
@@ -711,15 +730,21 @@ impl Instance {
                     mark_psiphon(store);
                     return Ok(Instance { socks_port: port, proc: p, name: what.to_string(), ping_ms: d.as_millis() as u64, pinned: None, chain: Vec::new() });
                 }
-                Err(x) => last = x,
+                Err(x) => {
+                    p.dump(store);
+                    last = x;
+                }
             }
         }
-        Err(format!("Psiphon didn't connect ({last})"))
+        Err(format!("Psiphon didn't connect ({last}). Full output: aether/last-run.log in the app's config folder"))
     }
 }
 
 fn psiphon_env(store: &Store, bins: &bin::Bins, front: &Front, mode: &str, port: u16, via: Option<u16>) -> Result<Env, String> {
     let psi = bins.psiphon.as_ref().ok_or_else(|| "Psiphon isn't in this build (psiphon-tunnel-core is missing)".to_string())?;
+    // psiphon-tunnel-core exits at once ("stopped before it was ready") when its data directory can't be opened.
+    let pdir = dir(store).join("psiphon");
+    std::fs::create_dir_all(&pdir).map_err(|x| format!("Can't create Psiphon's data folder {} ({x})", pdir.display()))?;
     let mut v = vec![
         e("AETHER_CONFIG", base_config(store)),
         e("AETHER_PSIPHON", "only"),

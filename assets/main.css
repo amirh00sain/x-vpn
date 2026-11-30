@@ -19,7 +19,7 @@ a{color:inherit;text-decoration:none}
 
 .app{position:relative;width:100%;height:100%;overflow:hidden;background:var(--bg);
   padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
-.screen{position:absolute;inset:0;opacity:0;visibility:hidden;pointer-events:none;transform:translate3d(0,14px,0) scale(.985);contain:layout paint;
+.screen{position:absolute;inset:0;opacity:0;visibility:hidden;pointer-events:none;transform:translate3d(0,14px,0);contain:layout paint;
   transition:opacity .42s var(--spring),transform .5s var(--spring),visibility 0s linear .42s}
 .screen.on{opacity:1;visibility:visible;pointer-events:auto;transform:none;transition-delay:0s}
 .scroll{position:absolute;inset:0;overflow-y:auto;overflow-x:hidden;padding:68px 0 150px;scrollbar-width:none;overscroll-behavior-y:contain}
@@ -36,9 +36,9 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 .press:active{transform:scale(.95);opacity:.85;transition-duration:.12s}
 
 /* ---------------- Home ---------------- */
-.glow{position:absolute;inset:0;pointer-events:none;will-change:opacity;transition:opacity .9s cubic-bezier(.32,.72,0,1)}
-.glow.r{background:radial-gradient(120% 55% at 50% -8%,rgba(var(--glow-a),.26),transparent 62%)}
-.glow.g{background:radial-gradient(120% 55% at 50% -8%,rgba(var(--glow-b),.24),transparent 62%);opacity:0}
+.glow{position:absolute;left:0;right:0;top:0;height:70%;pointer-events:none;transition:opacity .9s cubic-bezier(.32,.72,0,1)}
+.glow.r{background:radial-gradient(120% 79% at 50% -11%,rgba(var(--glow-a),.26),transparent 62%)}
+.glow.g{background:radial-gradient(120% 79% at 50% -11%,rgba(var(--glow-b),.24),transparent 62%);opacity:0}
 .app.on .glow.g{opacity:1}.app.on .glow.r{opacity:0}
 
 .home{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:30px;padding-bottom:70px}
@@ -259,13 +259,10 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 .upd{transition:right .55s var(--spring),transform .5s var(--bounce),background-color .3s}
 @media(hover:hover) and (pointer:fine){.themeb:hover:not(:active):not(.hide){transform:scale(1.08);background:rgba(var(--ov),.16)}}
 
-/* circular reveal from the button (View Transitions) */
-::view-transition-old(root),::view-transition-new(root){animation:none;mix-blend-mode:normal}
-::view-transition-old(root){z-index:1}
-::view-transition-new(root){z-index:2;animation:vtreveal .8s var(--spring) both}
-@keyframes vtreveal{from{clip-path:circle(0px at var(--tx,100%) var(--ty,0))}to{clip-path:circle(160vmax at var(--tx,100%) var(--ty,0))}}
-/* fallback: everything cross-fades its colours */
-:root.tt *,:root.tt *::before,:root.tt *::after{transition-property:background-color,color,border-color,fill,stroke,box-shadow,opacity!important;transition-duration:.7s!important;transition-timing-function:ease!important}
+/* Theme switch: only the surfaces that actually change colour cross-fade, for a short time. No view transitions
+   (they crash WebKitGTK) and no `*` selector (it restarted a transition on every element: lag, especially full screen). */
+:root.tt body,:root.tt .app,:root.tt .orb,:root.tt .card,:root.tt .pop,:root.tt .tabs,:root.tt .themeb,:root.tt .loc,:root.tt .pill,:root.tt h1,:root.tt h2{
+  transition:background-color .3s ease,color .3s ease,border-color .3s ease!important}
 
 /* ---------------- iOS-style touch feedback ---------------- */
 button{transition:transform .5s var(--bounce),background-color .3s,opacity .3s}
@@ -278,3 +275,12 @@ button{transition:transform .5s var(--bounce),background-color .3s,opacity .3s}
 .stats .chip:nth-child(2){animation-delay:.08s}.stats .chip:nth-child(3){animation-delay:.16s}
 .tabs button.on .ic{animation:tabpop .6s var(--bounce)}
 @keyframes tabpop{from{transform:scale(.8)}to{transform:none}}
+
+/* Big windows (maximised / full screen): every animated layer is several times larger, so drop the entrance
+   choreography and the full-window transitions; the UI is a centred column anyway. */
+@media (min-width:900px),(min-height:1000px){
+  .rise,.arow,.alist .arow,.stats .chip,.accb{animation:none!important}
+  .screen{transition:opacity .2s linear,visibility 0s linear .2s;transform:none}
+  .screen.on{transition-delay:0s}
+  .glow{transition:opacity .3s linear}
+}

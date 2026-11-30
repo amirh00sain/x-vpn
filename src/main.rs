@@ -41,22 +41,24 @@ window.xvLocCenter=function(){var e=row();if(!e)return;var a=e.querySelector('.l
 setTimeout(function(){window.xvLocCenter&&window.xvLocCenter()},60);
 })()"#;
 
-/// Light / dark theme. `xvThemeToggle(x, y)` flips it with a circular reveal from the button (View Transitions where the
-/// web view has them, otherwise a smooth colour cross-fade), and remembers the choice.
+/// Light / dark theme. `xvThemeToggle()` flips it and remembers the choice.
+/// No View Transitions on purpose: `document.startViewTransition` snapshots the whole window into big textures
+/// and crashes WebKitGTK / some WebView2 builds (and lags badly full screen). Instead only the colour tokens
+/// cross-fade for a very short time (class `tt`, see main.css), which is cheap and crash-free.
 const THEME_JS: &str = r#"(function(){
 if(window.xvThemeToggle)return;
-var root=document.documentElement;
+var root=document.documentElement,busy=false;
 function set(t){root.setAttribute('data-theme',t);try{localStorage.setItem('xvtheme',t)}catch(e){}}
 try{var s=localStorage.getItem('xvtheme');if(s==='light'||s==='dark')root.setAttribute('data-theme',s);else root.setAttribute('data-theme','dark')}catch(e){root.setAttribute('data-theme','dark')}
-window.xvThemeToggle=function(x,y){
+window.xvThemeToggle=function(){
+ if(busy)return;busy=true;
  var t=root.getAttribute('data-theme')==='light'?'dark':'light';
- var calm=matchMedia('(prefers-reduced-motion:reduce)').matches;
- if(!calm&&document.startViewTransition){
-  root.style.setProperty('--tx',x+'px');root.style.setProperty('--ty',y+'px');
-  try{document.startViewTransition(function(){set(t)});return}catch(e){}
- }
- root.classList.add('tt');set(t);
- setTimeout(function(){root.classList.remove('tt')},800);
+ var calm=false;try{calm=matchMedia('(prefers-reduced-motion:reduce)').matches}catch(e){}
+ if(!calm)root.classList.add('tt');
+ requestAnimationFrame(function(){
+  set(t);
+  setTimeout(function(){root.classList.remove('tt');busy=false},calm?0:380);
+ });
 };
 })()"#;
 
@@ -669,8 +671,8 @@ fn App() -> Element {
             // Theme (top right of Home): light = blue and white, dark = black. Animated, see THEME_JS.
             button { class: if tab() == 0 { "themeb" } else { "themeb hide" }, aria_label: "Change theme", title: "Light / dark",
                 onclick: move |e: MouseEvent| {
-                    let p = e.client_coordinates();
-                    let _ = document::eval(&format!("window.xvThemeToggle&&window.xvThemeToggle({},{})", p.x as i32, p.y as i32));
+                    let _ = e;
+                    let _ = document::eval("window.xvThemeToggle&&window.xvThemeToggle()");
                 },
                 svg { class: "ic mn", view_box: "0 0 24 24", path { d: "M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a.6.6 0 0 0-.8-.7A9.5 9.5 0 1 0 21.2 15a.6.6 0 0 0-.7-.8z" } }
                 svg { class: "ic sn", view_box: "0 0 24 24",
