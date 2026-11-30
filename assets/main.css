@@ -127,22 +127,17 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 }
 @media(prefers-reduced-motion:reduce){*{animation-duration:.01ms!important;transition-duration:.01ms!important}}
 
-/* ---------------- Type selector: glass drop-down ---------------- */
+/* ---------------- Type selector: solid drop-down ---------------- */
 .grp.sel{position:relative;overflow:visible;z-index:25;margin-bottom:14px}
 .grp.sel .li{border-bottom:0;border-radius:16px}
 .li .val{display:flex;align-items:center;gap:6px;flex:none;color:var(--mut);font-size:15px;font-weight:500}
 .chev{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;transition:transform .28s cubic-bezier(.32,.72,0,1)}
 .sel.open .chev{transform:rotate(180deg)}
-.scrim{position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.28)}
+.scrim{position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.55)}
 .gmenu{position:absolute;left:0;right:0;top:calc(100% + 8px);z-index:30;padding:6px;border-radius:20px;transform-origin:top center;
-  background:linear-gradient(180deg,rgba(255,255,255,.16),rgba(255,255,255,.05)),rgba(30,30,34,.82);
-  border:1px solid rgba(255,255,255,.18);
-  box-shadow:0 22px 48px rgba(0,0,0,.6),inset 0 1px 0 rgba(255,255,255,.28),inset 0 -1px 0 rgba(255,255,255,.04);
+  background:#1c1c20;border:1px solid #34343a;
+  box-shadow:0 22px 48px rgba(0,0,0,.7);
   animation:gmenu .24s cubic-bezier(.16,.84,.24,1) both}
-@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
-  .gmenu{background:linear-gradient(180deg,rgba(255,255,255,.18),rgba(255,255,255,.04)),rgba(40,40,46,.46);
-    -webkit-backdrop-filter:blur(24px) saturate(1.7);backdrop-filter:blur(24px) saturate(1.7)}
-}
 @keyframes gmenu{from{opacity:0;transform:translateY(-8px) scale(.96)}to{opacity:1;transform:none}}
 .gopt{display:flex;align-items:center;gap:12px;width:100%;padding:12px 14px;border-radius:14px;text-align:left;color:var(--fg);transition:background-color .2s}
 .gopt .t{flex:1;min-width:0}
