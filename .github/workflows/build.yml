@@ -20,6 +20,9 @@ env:
   # Tor Expert Bundle (tor + lyrebird + pt_config.json with built-in bridges). Stable as of Nov 2026;
   # bump when Tor Browser releases: https://download.torproject.org/tor/
   TOR_BUNDLE: "16.0.3"
+  # Aether (AGPL-3.0, run as a separate process) release to bundle: "latest" or a tag such as v2.4.0.
+  # Its archives carry aether + pt/psiphon-tunnel-core. https://github.com/CluvexStudio/Aether/releases
+  AETHER_VERSION: "latest"
 
 jobs:
   meta:
@@ -65,6 +68,18 @@ jobs:
           tar -tzf sidecar/tor-bundle.tar.gz > /tmp/bundle.lst
           head -20 /tmp/bundle.lst
           grep -qx 'tor/tor' /tmp/bundle.lst || { echo "tor/tor missing: Expert Bundle layout changed"; exit 1; }
+      - name: Fetch Aether + Psiphon (embedded into the AppImage)
+        run: |
+          mkdir -p sidecar ae
+          base="https://github.com/CluvexStudio/Aether/releases"
+          [ "$AETHER_VERSION" = latest ] && url="$base/latest/download" || url="$base/download/$AETHER_VERSION"
+          curl -fL -o ae.tar.gz "$url/aether-linux-x86_64-musl.tar.gz"
+          tar -xzf ae.tar.gz -C ae
+          mkdir -p ae-out/pt
+          cp "$(find ae -type f -name aether | head -n1)" ae-out/aether
+          cp "$(find ae -type f -name psiphon-tunnel-core | head -n1)" ae-out/pt/psiphon-tunnel-core
+          chmod +x ae-out/aether ae-out/pt/psiphon-tunnel-core
+          tar -czf sidecar/aether-bundle.tar.gz -C ae-out .
       - name: Build the TUN helper (embedded into the AppImage)
         run: |
           cargo build --release --manifest-path helper/Cargo.toml
@@ -72,7 +87,7 @@ jobs:
       - name: Bundle AppImage
         env:
           NO_STRIP: "true"
-        run: dx bundle --platform linux --release --package-types appimage --features embed-tor,embed-helper
+        run: dx bundle --platform linux --release --package-types appimage --features embed-tor,embed-helper,embed-aether
       # dx's AppImage keeps WebKitGTK's absolute Debian path (/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/...),
       # so it crashes on Arch/Fedora/openSUSE/NixOS... ("Unable to spawn WebKitNetworkProcess").
       # Same trick as Tauri: ship the helper processes, patch "/usr" -> "././" in libwebkit2gtk (same length),
@@ -135,6 +150,17 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path sidecar | Out-Null
           curl.exe -fL -o sidecar/tor-bundle.tar.gz "https://dist.torproject.org/torbrowser/$env:TOR_BUNDLE/tor-expert-bundle-windows-x86_64-$env:TOR_BUNDLE.tar.gz"
+      - name: Fetch Aether + Psiphon (embedded into the exe)
+        shell: bash
+        run: |
+          mkdir -p sidecar ae ae-out/pt
+          base="https://github.com/CluvexStudio/Aether/releases"
+          if [ "$AETHER_VERSION" = latest ]; then url="$base/latest/download"; else url="$base/download/$AETHER_VERSION"; fi
+          curl -fL -o ae.zip "$url/aether-windows-x86_64.zip"
+          7z x -y ae.zip -oae > /dev/null
+          cp "$(find ae -type f -name aether.exe | head -n1)" ae-out/aether.exe
+          cp "$(find ae -type f -name psiphon-tunnel-core.exe | head -n1)" ae-out/pt/psiphon-tunnel-core.exe
+          tar -czf sidecar/aether-bundle.tar.gz -C ae-out .
       - name: Build the TUN helper and fetch Wintun (both embedded into the exe)
         run: |
           cargo build --release --manifest-path helper/Cargo.toml
@@ -145,7 +171,7 @@ jobs:
           Expand-Archive wintun.zip -DestinationPath wintun-x
           Copy-Item wintun-x/wintun/bin/amd64/wintun.dll sidecar/wintun.dll
       - name: Bundle
-        run: dx bundle --platform windows --release --package-types nsis --features embed-tor,embed-helper
+        run: dx bundle --platform windows --release --package-types nsis --features embed-tor,embed-helper,embed-aether
       - name: Collect
         shell: bash
         run: |
@@ -199,6 +225,17 @@ jobs:
             tar -xzf tor-android/$a.tar.gz -C tor-android/$a
             find tor-android/$a -type f | head -20
           done
+      - name: Fetch Aether + Psiphon for Android (static musl builds, run from nativeLibraryDir)
+        run: |
+          base="https://github.com/CluvexStudio/Aether/releases"
+          [ "$AETHER_VERSION" = latest ] && url="$base/latest/download" || url="$base/download/$AETHER_VERSION"
+          for a in aarch64 x86_64; do
+            mkdir -p ae-android/$a
+            curl -fL -o ae-android/$a.tar.gz "$url/aether-linux-$a-musl.tar.gz"
+            tar -xzf ae-android/$a.tar.gz -C ae-android/$a
+            cp "$(find ae-android/$a -type f -name aether | head -n1)" ae-android/$a/aether.bin
+            cp "$(find ae-android/$a -type f -name psiphon-tunnel-core | head -n1)" ae-android/$a/psiphon.bin
+          done
       - name: Merge into one universal APK and sign
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
@@ -231,6 +268,12 @@ jobs:
                       out.writestr(f"lib/{abi}/{dst}", open(p, "rb").read())
                   elif dst in ("libTor.so", "libLyrebird.so"):
                       raise SystemExit(f"missing {p} - check the Expert Bundle layout")
+              # Aether + Psiphon (same trick: lib/<abi>/lib*.so is the only place Android lets an app exec from)
+              for src, dst in {"aether.bin": "libAether.so", "psiphon.bin": "libPsiphon.so"}.items():
+                  p = f"ae-android/{arch}/{src}"
+                  if not os.path.isfile(p):
+                      raise SystemExit(f"missing {p} - check the Aether release layout")
+                  out.writestr(f"lib/{abi}/{dst}", open(p, "rb").read())
           out.close()
           PY
           BT=$(ls -d $ANDROID_HOME/build-tools/34.0.0)
