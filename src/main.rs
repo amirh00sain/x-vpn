@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod engine;
 mod platform;
 
-use engine::{Kind, Prefs, Release, ScanBest, Status};
+use engine::{AScan, AutoRow, AutoState, Kind, Prefs, Reg, Release, ScanBest, Status};
 
 // The stylesheet is compiled into the executable. `asset!()` would put it in an `assets/` folder next to the
 // exe, and the portable exe / AppImage copy only the binary, which left the app completely unstyled.
@@ -106,6 +106,16 @@ struct Ctx {
     upd_note: Signal<String>,
     scan: Signal<ScanUi>,
     scan_best: Signal<Option<ScanBest>>,
+    /// Scan sub-tabs: 0 WireGuard, 1 MASQUE, 2 Tor (`scan` / `scan_best` above are the Tor ones).
+    scan_wg: Signal<ScanUi>,
+    scan_mq: Signal<ScanUi>,
+    best_wg: Signal<Option<ScanBest>>,
+    best_mq: Signal<Option<ScanBest>>,
+    stab: Signal<usize>,
+    /// Aether registration state (Settings pills).
+    reg: Signal<Reg>,
+    /// Auto type: the methods that are being tested / are ready.
+    auto: Signal<Vec<AutoRow>>,
     ip: Signal<IpUi>,
     /// (upload, download) in bytes per second
     speed: Signal<(u64, u64)>,
@@ -153,8 +163,9 @@ static CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Connect / disconnect. While connecting, a tap cancels the attempt.
 fn toggle(ctx: Ctx) {
-    let Ctx { mut status, mut msg, mut progress, prefs, scan, .. } = ctx;
-    if status() == Status::Off && matches!(*scan.peek(), ScanUi::Busy(_)) {
+    let Ctx { mut status, mut msg, mut progress, prefs, scan, scan_wg, scan_mq, .. } = ctx;
+    let busy = |s: &ScanUi| matches!(s, ScanUi::Busy(_));
+    if status() == Status::Off && (busy(&scan.peek()) || busy(&scan_wg.peek()) || busy(&scan_mq.peek())) {
         msg.set(Msg::Err("A scan is running. Wait for it, or tap Cancel in the Scan tab.".into()));
         return;
     }
@@ -207,15 +218,29 @@ fn toggle(ctx: Ctx) {
     }
 }
 
-/// Scan tab button: starts a scan of every Tor bridge (saves the fastest), or cancels the running one.
-fn start_scan(ctx: Ctx) {
-    let Ctx { status, mut scan, mut scan_best, .. } = ctx;
+fn slot(ctx: Ctx, i: usize) -> (Signal<ScanUi>, Signal<Option<ScanBest>>) {
+    match i {
+        0 => (ctx.scan_wg, ctx.best_wg),
+        1 => (ctx.scan_mq, ctx.best_mq),
+        _ => (ctx.scan, ctx.scan_best),
+    }
+}
+
+/// Scan tab button of sub-tab `i` (0 WireGuard, 1 MASQUE, 2 Tor): one tap scans and saves the fastest endpoint /
+/// bridge; a tap while it runs cancels. Only one scan runs at a time.
+fn start_scan(ctx: Ctx, i: usize) {
+    let status = ctx.status;
+    let (mut scan, mut best) = slot(ctx, i);
     if matches!(*scan.peek(), ScanUi::Busy(_)) {
         SCAN_GEN.fetch_add(1, Ordering::SeqCst);
         spawn(async move {
             engine::scan_cancel().await;
             scan.set(ScanUi::Idle);
         });
+        return;
+    }
+    if (0..3).any(|k| matches!(*slot(ctx, k).0.peek(), ScanUi::Busy(_))) {
+        scan.set(ScanUi::Err("Another scan is running. Wait for it or cancel it first.".into()));
         return;
     }
     if *status.peek() != Status::Off {
@@ -231,14 +256,18 @@ fn start_scan(ctx: Ctx) {
                 sc.set(ScanUi::Busy(s));
             }
         };
-        let res = engine::scan(&say).await;
+        let res = match i {
+            2 => engine::scan(&say).await.map(|s| (s.best, format!("{} tested · {} answered", s.tested, s.alive))),
+            0 => engine::scan_aether(AScan::Wg, &say).await,
+            _ => engine::scan_aether(AScan::Masque, &say).await,
+        };
         if SCAN_GEN.load(Ordering::SeqCst) != gen {
             return;
         }
         match res {
-            Ok(sum) => {
-                scan_best.set(Some(sum.best));
-                scan.set(ScanUi::Done(format!("{} tested · {} answered", sum.tested, sum.alive)));
+            Ok((b, note)) => {
+                best.set(Some(b));
+                scan.set(ScanUi::Done(note));
             }
             Err(e) if e == engine::CANCELLED => scan.set(ScanUi::Idle),
             Err(e) => scan.set(ScanUi::Err(e)),
@@ -309,6 +338,13 @@ fn App() -> Element {
         upd_note: Signal::new(String::new()),
         scan: Signal::new(ScanUi::Idle),
         scan_best: Signal::new(None),
+        scan_wg: Signal::new(ScanUi::Idle),
+        scan_mq: Signal::new(ScanUi::Idle),
+        best_wg: Signal::new(None),
+        best_mq: Signal::new(None),
+        stab: Signal::new(2),
+        reg: Signal::new(Reg::default()),
+        auto: Signal::new(Vec::new()),
         ip: Signal::new(IpUi::None),
         speed: Signal::new((0, 0)),
     });
@@ -325,6 +361,12 @@ fn App() -> Element {
         }
         let mut best = ctx.scan_best;
         best.set(engine::scan_saved());
+        let (mut bw, mut bm, mut reg) = (ctx.best_wg, ctx.best_mq, ctx.reg);
+        bw.set(engine::scan_saved_aether(AScan::Wg));
+        bm.set(engine::scan_saved_aether(AScan::Masque));
+        // first launch: register Aether (MASQUE, WireGuard) and Psiphon in the background
+        engine::aether_prepare(None);
+        reg.set(engine::aether_status());
         check_update(ctx);
         if ctx.prefs.peek().auto_connect {
             toggle(ctx);
@@ -370,6 +412,22 @@ fn App() -> Element {
                 IP_GEN.fetch_add(1, Ordering::SeqCst);
                 speed.set((0, 0));
                 ip.set(IpUi::None);
+            }
+        }
+    });
+
+    // Registration pills (Settings) and the Auto list (Home, while an Auto connect is running).
+    use_future(move || async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            let (mut reg, mut auto) = (ctx.reg, ctx.auto);
+            let r = engine::aether_status();
+            if *reg.peek() != r {
+                reg.set(r);
+            }
+            let rows = if *ctx.status.peek() == Status::Connecting { engine::auto_rows() } else { Vec::new() };
+            if *auto.peek() != rows {
+                auto.set(rows);
             }
         }
     });
@@ -453,6 +511,7 @@ fn HomeTab() -> Element {
     let ip = (ctx.ip)();
     let (up_bps, down_bps) = (ctx.speed)();
     let (dl, ul) = (rate(down_bps), rate(up_bps));
+    let auto_rows = (ctx.auto)();
 
     let orb = match status {
         Status::Off => "orb",
@@ -488,6 +547,35 @@ fn HomeTab() -> Element {
                 }
                 if status == Status::Connecting { small { class: "hint", "Tap the button to cancel" } }
                 if !upd_note.is_empty() { small { class: "hint upn", "{upd_note}" } }
+            }
+            // Auto type: every method that is up (or still being tested), with ping and speed. Tap one to use it.
+            if status == Status::Connecting && !auto_rows.is_empty() {
+                div { class: "alist rise", style: "--d:2",
+                    for r in auto_rows {
+                        match r.state.clone() {
+                            AutoState::Ready { ping_ms, bps, detail } => rsx! {
+                                button { key: "{r.kind.name()}", class: "arow ok", onclick: move |_| engine::auto_choose(r.kind),
+                                    div { class: "t", b { "{r.kind.name()}" } small { "{detail}" } }
+                                    div { class: "m",
+                                        span { if ping_ms > 0 { "{ping_ms} ms" } else { "— ms" } }
+                                        span { if bps > 0 { "{rate(bps)}" } else { "— /s" } }
+                                    }
+                                }
+                            },
+                            AutoState::Testing(t) => rsx! {
+                                div { key: "{r.kind.name()}", class: "arow wait",
+                                    div { class: "t", b { "{r.kind.name()}" } small { "{t}" } }
+                                    span { class: "spin" }
+                                }
+                            },
+                            AutoState::Failed(e) => rsx! {
+                                div { key: "{r.kind.name()}", class: "arow bad",
+                                    div { class: "t", b { "{r.kind.name()}" } small { "{e}" } }
+                                }
+                            },
+                        }
+                    }
+                }
             }
             // Under the button while connected: public IP, then download / upload speed.
             if status == Status::On {
@@ -526,37 +614,47 @@ fn HomeTab() -> Element {
     }
 }
 
-/// Scan tab: one button that tests every Tor bridge and saves the fastest one.
+/// Scan tab: three sub-tabs (WireGuard, MASQUE, Tor), each with one button that scans by itself and saves the fastest.
 #[component]
 fn ScanTab() -> Element {
     let ctx: Ctx = use_context();
-    let scan = (ctx.scan)();
-    let best = (ctx.scan_best)();
+    let mut stab = ctx.stab;
+    let i = stab();
+    let (scan_sig, best_sig) = slot(ctx, i);
+    let (scan, best) = (scan_sig(), best_sig());
+    let (name, what) = match i {
+        0 => ("WireGuard scanner", "WireGuard endpoints"),
+        1 => ("MASQUE scanner", "MASQUE gateways (h3 and h2)"),
+        _ => ("Bridge scanner", "Tor bridges"),
+    };
 
     let orb = match &scan {
         ScanUi::Busy(_) => "orb busy",
         ScanUi::Done(_) => "orb on",
         _ => "orb",
     };
-    let saved = best
-        .as_ref()
-        .map(|b| format!("{} · {} · {} ms", b.transport, b.addr, b.ms))
-        .unwrap_or_default();
+    let saved = best.as_ref().map(|b| format!("{} · {} · {} ms", b.transport, b.addr, b.ms)).unwrap_or_default();
     let (title, sub, hint, is_err): (&str, String, String, bool) = match &scan {
         ScanUi::Idle => (
-            "Bridge scanner",
-            if saved.is_empty() { "Tap to test all Tor bridges".into() } else { format!("Saved: {saved}") },
+            name,
+            if saved.is_empty() { format!("Tap to test all {what}") } else { format!("Saved: {saved}") },
             if saved.is_empty() { String::new() } else { "Tap to scan again".into() },
             false,
         ),
         ScanUi::Busy(s) => ("Scanning…", s.clone(), "Tap the button to cancel".into(), false),
-        ScanUi::Done(stats) => ("Fastest bridge saved", saved.clone(), stats.clone(), false),
+        ScanUi::Done(stats) => ("Fastest saved", saved.clone(), stats.clone(), false),
         ScanUi::Err(e) => ("Scan failed", e.clone(), "Tap to try again".into(), true),
     };
 
     rsx! {
+        div { class: "seg", style: "--i:{i}",
+            div { class: "hl" }
+            for (n, label) in [(0usize, "WireGuard"), (1, "MASQUE"), (2, "Tor")] {
+                button { key: "{label}", class: if i == n { "on" } else { "" }, onclick: move |_| stab.set(n), "{label}" }
+            }
+        }
         div { class: "home",
-            button { class: "{orb} rise", aria_label: "Scan bridges", onclick: move |_| start_scan(ctx),
+            button { class: "{orb} rise", aria_label: "Scan", onclick: move |_| start_scan(ctx, i),
                 svg { class: "pw", view_box: "0 0 24 24",
                     circle { cx: "11", cy: "11", r: "6.5" }
                     path { d: "M20 20l-4.4-4.4" }
@@ -594,6 +692,7 @@ fn SettingsTab() -> Element {
     let p = prefs();
 
     let mut open = use_signal(|| false);
+    let p_reg = (ctx.reg)();
     let android = cfg!(target_os = "android");
     let tun_sub = if android {
         "Always on for Android (VpnService)"
@@ -604,6 +703,11 @@ fn SettingsTab() -> Element {
     rsx! {
         div { class: "scroll",
             div { class: "col",
+                // Registration state, top centre: green = ready, red = not registered yet (pulses while it runs).
+                div { class: "regs rise",
+                    span { class: pill(p_reg.masque, p_reg.busy), i {} "MASQUE" }
+                    span { class: pill(p_reg.psiphon, p_reg.busy), i {} "Psiphon" }
+                }
                 h1 { class: "rise", "Settings" }
                 // Engine type: glass drop-down. The group isn't clipped, so the menu can overlap what's below.
                 div { class: if open() { "grp sel open rise" } else { "grp sel rise" }, style: "--d:1",
@@ -626,6 +730,7 @@ fn SettingsTab() -> Element {
                         }
                     }
                 }
+                if p.kind == Kind::Psiphon { PsiphonBox {} }
                 div { class: "grp rise", style: "--d:2",
                     Row { title: "TUN mode", sub: tun_sub, on: p.tun, disabled: android,
                         onclick: move |_| { let mut n = prefs(); n.tun = !n.tun; prefs.set(n); save(n); } }
@@ -633,7 +738,7 @@ fn SettingsTab() -> Element {
                         onclick: move |_| { let mut n = prefs(); n.kill_switch = !n.kill_switch; prefs.set(n); save(n); } }
                     Row { title: "Bypass .ir sites", sub: "Iranian websites connect directly (system proxy mode only)", on: p.bypass_ir,
                         onclick: move |_| { let mut n = prefs(); n.bypass_ir = !n.bypass_ir; prefs.set(n); save(n); } }
-                    Row { title: "Turn on scanner", sub: "Adds a Scan tab that tests every Tor bridge and saves the fastest. Connect (Tor) then uses that bridge", on: p.scanner,
+                    Row { title: "Turn on scanner", sub: "Adds a Scan tab (WireGuard, MASQUE, Tor) that finds and saves the fastest endpoint. Connect (Tor, Aether) then uses it", on: p.scanner,
                         onclick: move |_| { let mut n = prefs(); n.scanner = !n.scanner; prefs.set(n); save(n); } }
                     Row { title: "Connect on launch", sub: "Start the VPN when the app opens", on: p.auto_connect,
                         onclick: move |_| { let mut n = prefs(); n.auto_connect = !n.auto_connect; prefs.set(n); save(n); } }
@@ -738,6 +843,79 @@ fn PortRow(label: &'static str, addr: String, mut copied: Signal<String>) -> Ele
             span { class: "k", "{label}" }
             span { class: "v", "{addr}" }
             span { class: "cp", if copied() == addr { "Copied" } else { "Copy" } }
+        }
+    }
+}
+
+fn pill(ok: bool, busy: bool) -> &'static str {
+    match (ok, busy) {
+        (true, _) => "pill ok",
+        (false, true) => "pill bad busy",
+        (false, false) => "pill bad",
+    }
+}
+
+/// Settings -> Psiphon accordion (closed by default): SNI names and edge IPs for domain fronting. They are saved
+/// and handed only to Psiphon's CDN fronting scan.
+#[component]
+fn PsiphonBox() -> Element {
+    let mut open = use_signal(|| false);
+    let mut front = use_signal(engine::psiphon_front);
+    let mut sni_in = use_signal(String::new);
+    let mut ip_in = use_signal(String::new);
+    let mut err = use_signal(String::new);
+    let f = front();
+
+    rsx! {
+        div { class: if open() { "grp acc open rise" } else { "grp acc rise" }, style: "--d:2",
+            button { class: "li", onclick: move |_| { let v = open(); open.set(!v); },
+                div { class: "t", b { "Psiphon" } small { "Domain fronting: SNI names and IPs" } }
+                div { class: "val",
+                    svg { class: "chev", view_box: "0 0 24 24", path { d: "M6 9l6 6 6-6" } }
+                }
+            }
+            if open() {
+                div { class: "accb",
+                    div { class: "addrow",
+                        input { r#type: "text", placeholder: "SNI, e.g. cdn.example.com", value: "{sni_in}",
+                            oninput: move |e| sni_in.set(e.value()) }
+                        button { class: "add", onclick: move |_| {
+                            let v = sni_in().trim().to_string();
+                            if !engine::valid_front_sni(&v) { err.set("Not a valid domain name".into()); return; }
+                            let mut n = front();
+                            if !n.snis.contains(&v) { n.snis.push(v); engine::set_psiphon_front(&n); front.set(n); }
+                            sni_in.set(String::new()); err.set(String::new());
+                        }, "Add" }
+                    }
+                    div { class: "chips",
+                        for (k, v) in f.snis.iter().cloned().enumerate() {
+                            button { key: "s{k}", class: "chip2", title: "Remove",
+                                onclick: move |_| { let mut n = front(); if k < n.snis.len() { n.snis.remove(k); } engine::set_psiphon_front(&n); front.set(n); },
+                                "{v}  ×" }
+                        }
+                    }
+                    div { class: "addrow",
+                        input { r#type: "text", placeholder: "IP, e.g. 104.16.0.1", value: "{ip_in}",
+                            oninput: move |e| ip_in.set(e.value()) }
+                        button { class: "add", onclick: move |_| {
+                            let v = ip_in().trim().to_string();
+                            if !engine::valid_front_ip(&v) { err.set("Not a valid IP address".into()); return; }
+                            let mut n = front();
+                            if !n.ips.contains(&v) { n.ips.push(v); engine::set_psiphon_front(&n); front.set(n); }
+                            ip_in.set(String::new()); err.set(String::new());
+                        }, "Add" }
+                    }
+                    div { class: "chips",
+                        for (k, v) in f.ips.iter().cloned().enumerate() {
+                            button { key: "i{k}", class: "chip2", title: "Remove",
+                                onclick: move |_| { let mut n = front(); if k < n.ips.len() { n.ips.remove(k); } engine::set_psiphon_front(&n); front.set(n); },
+                                "{v}  ×" }
+                        }
+                    }
+                    if !err().is_empty() { small { class: "nwarn", style: "color:var(--red)", "{err}" } }
+                    small { class: "nwarn", "Used only for Psiphon's domain fronting (CDN edges). Empty = Psiphon's built-in lists." }
+                }
+            }
         }
     }
 }

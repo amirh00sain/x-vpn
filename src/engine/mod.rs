@@ -1,6 +1,7 @@
-//! Engines: Tor (with bridges) and Opera (Opera's free VPN, see opera/). The UI only talks to
-//! `connect()` / `disconnect()` / `recover()` / `health()`. Both engines end up as a SOCKS5 listener on
-//! 127.0.0.1, so system proxy and TUN work the same for either.
+//! Engines: Tor (with bridges), Opera (Opera's free VPN, see opera/), VeePN (veepn/), Aether (WireGuard / MASQUE /
+//! ECH through Cloudflare WARP, aether/), Psiphon (through Aether's driver, aether/) and Auto (auto.rs: tries them
+//! all and lets the user pick). The UI only talks to `connect()` / `disconnect()` / `recover()` / `health()`.
+//! Every engine ends up as a SOCKS5 listener on 127.0.0.1, so system proxy and TUN work the same for all.
 //!
 //! Desktop connect: find a route to Tor (session.rs), verify it, then either
 //!   * system-proxy mode: set the system SOCKS5 proxy (sysproxy.rs), or
@@ -10,6 +11,8 @@
 
 #![allow(dead_code)]
 
+mod aether;
+mod auto;
 mod bridges;
 mod bundle;
 mod meter;
@@ -118,6 +121,8 @@ pub fn live_kind() -> Option<Kind> {
         0 => Some(Kind::Tor),
         1 => Some(Kind::Opera),
         2 => Some(Kind::Veepn),
+        3 => Some(Kind::Aether),
+        4 => Some(Kind::Psiphon),
         _ => None,
     }
 }
@@ -144,16 +149,25 @@ pub enum Kind {
     Tor,
     Opera,
     Veepn,
+    /// Cloudflare WARP through Aether: WireGuard or MASQUE (h3 / h2, ECH ...), decided by what the network allows.
+    Aether,
+    /// Psiphon, driven by Aether (`--psiphon-only`).
+    Psiphon,
+    /// Tries every method, shows the ones that connected with ping and speed, the user picks.
+    Auto,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 3] = [Kind::Tor, Kind::Opera, Kind::Veepn];
+    pub const ALL: [Kind; 6] = [Kind::Tor, Kind::Opera, Kind::Veepn, Kind::Aether, Kind::Psiphon, Kind::Auto];
 
     pub fn name(self) -> &'static str {
         match self {
             Kind::Tor => "Tor",
             Kind::Opera => "Opera",
             Kind::Veepn => "VeePN",
+            Kind::Aether => "Aether",
+            Kind::Psiphon => "Psiphon",
+            Kind::Auto => "Auto",
         }
     }
 
@@ -162,6 +176,9 @@ impl Kind {
             Kind::Tor => "Bridges and obfs4: slower, built to beat blocking",
             Kind::Opera => "Opera's free servers: fast, finds a server by itself",
             Kind::Veepn => "VeePN's free network: fully automatic, picks the fastest location",
+            Kind::Aether => "WARP: WireGuard or MASQUE (h3 / h2 / ECH), chosen for your network",
+            Kind::Psiphon => "Psiphon's network: connects to its locations, domain fronting",
+            Kind::Auto => "Tests every method, you pick by ping and speed",
         }
     }
 
@@ -170,6 +187,9 @@ impl Kind {
             Kind::Tor => 0,
             Kind::Opera => 1,
             Kind::Veepn => 2,
+            Kind::Aether => 3,
+            Kind::Psiphon => 4,
+            Kind::Auto => 5,
         }
     }
 
@@ -177,6 +197,9 @@ impl Kind {
         match s {
             "1" => Kind::Opera,
             "2" => Kind::Veepn,
+            "3" => Kind::Aether,
+            "4" => Kind::Psiphon,
+            "5" => Kind::Auto,
             _ => Kind::Tor,
         }
     }
@@ -254,6 +277,8 @@ pub(crate) enum Active {
     Tor(tor::Instance),
     Opera(opera::Instance),
     Veepn(veepn::Instance),
+    Aether(aether::Instance),
+    Psiphon(aether::Instance),
 }
 
 impl Active {
@@ -262,6 +287,8 @@ impl Active {
             Active::Tor(_) => "Tor",
             Active::Opera(_) => "The Opera engine",
             Active::Veepn(_) => "The VeePN engine",
+            Active::Aether(_) => "Aether",
+            Active::Psiphon(_) => "Psiphon",
         }
     }
 
@@ -270,6 +297,7 @@ impl Active {
             Active::Tor(i) => i.alive(),
             Active::Opera(i) => i.alive(),
             Active::Veepn(i) => i.alive(),
+            Active::Aether(i) | Active::Psiphon(i) => i.alive(),
         }
     }
 
@@ -285,6 +313,7 @@ impl Active {
             }
             Active::Opera(i) => i.stop().await,
             Active::Veepn(i) => i.stop().await,
+            Active::Aether(i) | Active::Psiphon(i) => i.stop().await,
         }
     }
 }
@@ -333,11 +362,15 @@ pub async fn connect(prefs: Prefs, say: &dyn Fn(String)) -> Result<String, Strin
                 if let Ok(mut g) = JOB.lock() {
                     g.take();
                 }
-                return match r {
+                let out = match r {
                     Ok(res) => res,
                     Err(e) if e.is_cancelled() => Err(CANCELLED.to_string()),
                     Err(e) => Err(format!("Internal error: {e}")),
                 };
+                if out.is_ok() {
+                    aether_after_connect();
+                }
+                return out;
             }
         }
     }
@@ -591,6 +624,212 @@ async fn start_veepn(store: &store::Store, bypass_ir: bool, say: Say<'_>) -> Res
     Ok((inst, via_tor))
 }
 
+// ---------------------------------------------------------------- Aether / Psiphon / Auto: API for the UI
+
+/// Which Aether scanner a Scan sub-tab runs (WireGuard or MASQUE; the Tor sub-tab uses `scan()`).
+pub use aether::scan::Which as AScan;
+/// What the Settings pills show: MASQUE registered, Psiphon ready, a registration running.
+pub use aether::Reg;
+/// Psiphon's domain-fronting lists (Settings -> Psiphon).
+pub use aether::Front as PsiphonFront;
+/// One line of the Auto list.
+pub use auto::{Row as AutoRow, State as AutoState};
+
+pub fn aether_status() -> Reg {
+    aether::status()
+}
+
+/// Registers what is missing, in the background: MASQUE + WireGuard identities and Psiphon's first bootstrap.
+/// `via` = a SOCKS5 port of a working connection to go through (after a connect), `None` = direct (first launch).
+pub fn aether_prepare(via: Option<u16>) {
+    let st = aether::status();
+    if aether::busy() || (st.masque && st.psiphon && via.is_none()) {
+        return;
+    }
+    let h = rt().spawn(aether::prepare(via));
+    aether::set_prep(h.abort_handle());
+}
+
+/// After any successful connect: whatever Aether still lacks is registered through the live connection.
+fn aether_after_connect() {
+    let st = aether::status();
+    if st.masque && st.psiphon {
+        return;
+    }
+    if let Some(p) = socks() {
+        aether_prepare(Some(p));
+    }
+}
+
+pub fn psiphon_front() -> PsiphonFront {
+    aether::Front::load(&store::Store::open())
+}
+
+pub fn set_psiphon_front(f: &PsiphonFront) {
+    f.save(&store::Store::open());
+}
+
+pub fn valid_front_ip(s: &str) -> bool {
+    aether::valid_ip(s)
+}
+
+pub fn valid_front_sni(s: &str) -> bool {
+    aether::valid_sni(s)
+}
+
+/// The fastest endpoint the last WireGuard / MASQUE scan saved.
+pub fn scan_saved_aether(which: AScan) -> Option<ScanBest> {
+    aether::scan::saved_best(&store::Store::open(), which)
+}
+
+#[cfg(not(feature = "demo"))]
+async fn scan_aether_impl(which: AScan, say: Say<'_>) -> Result<(ScanBest, String), String> {
+    aether::scan::scan(which, say).await
+}
+
+#[cfg(feature = "demo")]
+async fn scan_aether_impl(which: AScan, say: Say<'_>) -> Result<(ScanBest, String), String> {
+    for s in ["Registering Aether…", "Scanning…", "3 answered"] {
+        say(s.into());
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let (t, a) = if which == AScan::Wg { ("WireGuard", "162.159.192.1:2408") } else { ("MASQUE h3", "162.159.198.1:443") };
+    Ok((ScanBest { transport: t.into(), addr: a.into(), ms: 48 }, "demo".into()))
+}
+
+/// WireGuard / MASQUE scan: finds the fastest gateways, saves the best three of each kind. `scan_cancel()` stops it.
+pub async fn scan_aether(which: AScan, say: &dyn Fn(String)) -> Result<(ScanBest, String), String> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let mut job = rt().spawn(async move {
+        scan_aether_impl(which, &move |s: String| {
+            let _ = tx.send(s);
+        })
+        .await
+    });
+    if let Ok(mut g) = SCAN_JOB.lock() {
+        *g = Some(job.abort_handle());
+    }
+    let mut open = true;
+    loop {
+        tokio::select! {
+            m = rx.recv(), if open => match m {
+                Some(m) => say(m),
+                None => open = false,
+            },
+            r = &mut job => {
+                if let Ok(mut g) = SCAN_JOB.lock() {
+                    g.take();
+                }
+                return match r {
+                    Ok(res) => res,
+                    Err(e) if e.is_cancelled() => Err(CANCELLED.to_string()),
+                    Err(e) => Err(format!("Internal error: {e}")),
+                };
+            }
+        }
+    }
+}
+
+/// The Auto list while a connect in Auto mode is running.
+pub fn auto_rows() -> Vec<AutoRow> {
+    auto::rows()
+}
+
+/// The user tapped a method in the Auto list.
+pub fn auto_choose(kind: Kind) {
+    auto::choose(kind)
+}
+
+// ---------------------------------------------------------------- starting one engine (shared by every platform)
+
+/// Which self-test the TUN start-up runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Check {
+    Tor,
+    Generic,
+}
+
+/// An engine that is up and verified, before system proxy / TUN is set up for it.
+pub(crate) struct Launched {
+    pub kind: Kind,
+    pub active: Active,
+    pub port: u16,
+    pub note: String,
+    pub check: Check,
+    /// Tor only: the bridge in use (the TUN bypass list needs it).
+    pub bridge: Option<bridges::Bridge>,
+}
+
+/// Starts one engine and proves traffic flows through it. Used by every connect and by Auto's parallel tests.
+async fn launch_engine(kind: Kind, prefs: Prefs, store: &store::Store, say: Say<'_>) -> Result<Launched, String> {
+    let tun_flag = prefs.tun && cfg!(not(target_os = "android"));
+    match kind {
+        Kind::Tor => {
+            say("Preparing Tor…".into());
+            let (paths, bundle_dir) = tor_paths(store).await?;
+            // TUN mode can only keep Tor's own traffic out of the tunnel by destination IP (no Snowflake).
+            // Scanner on: use the bridge the Scan tab saved. Off: the usual automatic search.
+            let (inst, bridge) = if prefs.scanner {
+                session::bootstrap_pinned(&paths, store, say).await?
+            } else {
+                session::bootstrap(&paths, store, bundle_dir.as_deref(), tun_flag, say).await?
+            };
+            let route = session::label(&bridge);
+            let port = inst.socks_port;
+            let note = match session::verify(&inst, &route, say).await {
+                Ok(n) => n,
+                Err(e) => {
+                    inst.stop().await;
+                    return Err(e);
+                }
+            };
+            Ok(Launched { kind, active: Active::Tor(inst), port, note, check: Check::Tor, bridge })
+        }
+        Kind::Opera => {
+            // `.ir` direct connections would loop back into the tunnel, so that bypass is system-proxy only.
+            let (inst, via_tor) = start_opera(store, prefs.bypass_ir && !prefs.tun, say).await?;
+            let port = inst.socks_port;
+            say("Checking the connection…".into());
+            let ms = match opera::verify(port).await {
+                Ok(d) => d,
+                Err(e) => {
+                    inst.stop().await;
+                    return Err(e);
+                }
+            };
+            let note = format!("{} · check {} ms{}", inst.label(), ms.as_millis(), if via_tor { " · servers found via Tor" } else { "" });
+            Ok(Launched { kind, active: Active::Opera(inst), port, note, check: Check::Generic, bridge: None })
+        }
+        Kind::Veepn => {
+            let (inst, via_tor) = start_veepn(store, prefs.bypass_ir && !prefs.tun, say).await?;
+            let port = inst.socks_port;
+            say("Checking the connection…".into());
+            let ms = match veepn::verify(port).await {
+                Ok(d) => d,
+                Err(e) => {
+                    inst.stop().await;
+                    return Err(e);
+                }
+            };
+            let note = format!("{} · check {} ms{}", inst.label(), ms.as_millis(), if via_tor { " · servers found via Tor" } else { "" });
+            Ok(Launched { kind, active: Active::Veepn(inst), port, note, check: Check::Generic, bridge: None })
+        }
+        Kind::Aether => {
+            // already verified: the engine only counts as up once an HTTP request went through it
+            let inst = aether::Instance::start(store, prefs.scanner, say).await?;
+            let (port, note) = (inst.socks_port, inst.label());
+            Ok(Launched { kind, active: Active::Aether(inst), port, note, check: Check::Generic, bridge: None })
+        }
+        Kind::Psiphon => {
+            let inst = aether::Instance::start_psiphon(store, say).await?;
+            let (port, note) = (inst.socks_port, inst.label());
+            Ok(Launched { kind, active: Active::Psiphon(inst), port, note, check: Check::Generic, bridge: None })
+        }
+        // not an engine of its own: `imp::connect` runs `auto::run`, which launches the others through here
+        Kind::Auto => Err("Auto picks one of the other methods".to_string()),
+    }
+}
+
 // ---------------------------------------------------------------- demo (UI preview)
 #[cfg(feature = "demo")]
 mod imp {
@@ -598,7 +837,13 @@ mod imp {
     use std::time::Duration;
 
     pub async fn connect(p: Prefs, say: Say<'_>) -> Result<String, String> {
-        let steps: [&str; 3] = if p.kind == Kind::Opera {
+        let steps: [&str; 3] = if p.kind == Kind::Aether {
+            ["Registering Aether…", "Testing WireGuard · MASQUE h3 · MASQUE h2…", "MASQUE h2 + ECH · 61 ms"]
+        } else if p.kind == Kind::Psiphon {
+            ["Starting Psiphon…", "Psiphon · 12 s", "Psiphon · 84 ms"]
+        } else if p.kind == Kind::Auto {
+            ["Testing 5 methods…", "2 ready, 3 still testing…", "5 ready — demo has no list"]
+        } else if p.kind == Kind::Opera {
             ["Discovering servers…", "Testing 9 servers…", "Fastest: eu5.sec-tunnel.com"]
         } else if p.kind == Kind::Veepn {
             ["Listing the locations…", "Testing 56 servers in all locations…", "Fastest location: NL (48 ms)"]
@@ -621,12 +866,7 @@ mod imp {
 // ---------------------------------------------------------------- Android
 #[cfg(all(not(feature = "demo"), target_os = "android"))]
 mod imp {
-    use super::{
-        opera,
-        session::{self, label},
-        store::Store,
-        tor, tun_android, veepn, Active, Kind, Prefs, Say,
-    };
+    use super::{store::Store, tun_android, Active, Kind, Prefs, Say};
     use crate::platform::android as jni_bridge;
     use std::{sync::Mutex, time::Duration};
     use tokio::time::sleep;
@@ -642,57 +882,14 @@ mod imp {
         vpn_permission().await?;
 
         let store = Store::open();
-        let (active, port, note) = match prefs.kind {
-            Kind::Tor => {
-                say("Preparing Tor…".into());
-                let paths = tor::find_paths(None)?;
-                let (inst, bridge) = if prefs.scanner {
-                    session::bootstrap_pinned(&paths, &store, say).await?
-                } else {
-                    session::bootstrap(&paths, &store, None, false, say).await?
-                };
-                let route = label(&bridge);
-                let port = inst.socks_port;
-                let note = match session::verify(&inst, &route, say).await {
-                    Ok(n) => n,
-                    Err(e) => {
-                        inst.stop().await;
-                        return Err(e);
-                    }
-                };
-                (Active::Tor(inst), port, note)
-            }
-            Kind::Opera => {
-                // The whole app is excluded from the VPN, so Opera's servers need no bypass list.
-                let (inst, via_tor) = super::start_opera(&store, false, say).await?;
-                let port = inst.socks_port;
-                say("Checking the connection…".into());
-                let ms = match opera::verify(port).await {
-                    Ok(d) => d,
-                    Err(e) => {
-                        inst.stop().await;
-                        return Err(e);
-                    }
-                };
-                let note = format!("{} · check {} ms{}", inst.label(), ms.as_millis(), if via_tor { " · servers found via Tor" } else { "" });
-                (Active::Opera(inst), port, note)
-            }
-            Kind::Veepn => {
-                // The whole app is excluded from the VPN, so VeePN's servers need no bypass list.
-                let (inst, via_tor) = super::start_veepn(&store, false, say).await?;
-                let port = inst.socks_port;
-                say("Checking the connection…".into());
-                let ms = match veepn::verify(port).await {
-                    Ok(d) => d,
-                    Err(e) => {
-                        inst.stop().await;
-                        return Err(e);
-                    }
-                };
-                let note = format!("{} · check {} ms{}", inst.label(), ms.as_millis(), if via_tor { " · servers found via Tor" } else { "" });
-                (Active::Veepn(inst), port, note)
-            }
+        // The whole app is excluded from the VPN (addDisallowedApplication), so every engine and its transports
+        // keep their own network path and need no bypass list.
+        let l = if prefs.kind == Kind::Auto {
+            super::auto::run(prefs, say).await?
+        } else {
+            super::launch_engine(prefs.kind, prefs, &store, say).await?
         };
+        let (active, port, note, kind) = (l.active, l.port, l.note, l.kind);
 
         // Everything (TUN, gateway) goes through the traffic meter in front of the engine's port.
         let port = match super::meter::start(port).await {
@@ -728,7 +925,7 @@ mod imp {
                 }
                 *ACTIVE.lock().unwrap() = Some(active);
                 super::SOCKS.store(port, std::sync::atomic::Ordering::Relaxed);
-                super::LIVE_KIND.store(prefs.kind.code(), std::sync::atomic::Ordering::Relaxed);
+                super::LIVE_KIND.store(kind.code(), std::sync::atomic::Ordering::Relaxed);
                 Ok(format!("{note} · VPN is on"))
             }
             Err(e) => {
@@ -774,6 +971,7 @@ mod imp {
     pub async fn disconnect() {
         super::SOCKS.store(0, std::sync::atomic::Ordering::Relaxed);
         super::LIVE_KIND.store(255, std::sync::atomic::Ordering::Relaxed);
+        super::auto::stop_all().await;
         super::share::stop().await;
         super::meter::stop();
         let t = TUN.lock().unwrap().take();
@@ -805,13 +1003,7 @@ mod imp {
 // ---------------------------------------------------------------- Linux / Windows
 #[cfg(all(not(feature = "demo"), not(target_os = "android")))]
 mod imp {
-    use super::{
-        bundle, moat, opera,
-        session::{self, label},
-        share,
-        store::Store,
-        sysproxy, tor, tun, veepn, Active, Kind, Prefs, Say,
-    };
+    use super::{moat, share, store::Store, sysproxy, tun, Active, Check, Kind, Launched, Prefs, Say};
     use std::sync::Mutex;
 
     static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
@@ -827,91 +1019,32 @@ mod imp {
             tun::cleanup_stale(&store).await?;
         }
 
-        match prefs.kind {
-            Kind::Tor => connect_tor(prefs, &store, say).await,
-            Kind::Opera => connect_opera(prefs, &store, say).await,
-            Kind::Veepn => connect_veepn(prefs, &store, say).await,
-        }
-    }
-
-    async fn connect_tor(prefs: Prefs, store: &Store, say: Say<'_>) -> Result<String, String> {
-        say("Preparing Tor…".into());
-        let bundle_dir = bundle::prepare(store.root()).await;
-        let paths = tor::find_paths(bundle_dir.as_deref())?;
-
-        // TUN mode can only keep Tor's own traffic out of the tunnel by destination IP (no Snowflake).
-        // Scanner on: use the bridge the Scan tab saved. Off: the usual automatic search.
-        let (inst, bridge) = if prefs.scanner {
-            session::bootstrap_pinned(&paths, store, say).await?
+        let l = if prefs.kind == Kind::Auto {
+            super::auto::run(prefs, say).await?
         } else {
-            session::bootstrap(&paths, store, bundle_dir.as_deref(), prefs.tun, say).await?
+            super::launch_engine(prefs.kind, prefs, &store, say).await?
         };
-        let route = label(&bridge);
-        let port = inst.socks_port;
-        let note = match session::verify(&inst, &route, say).await {
-            Ok(n) => n,
-            Err(e) => {
-                inst.stop().await;
-                return Err(e);
-            }
-        };
+        let Launched { kind, active, port, note, check, bridge } = l;
         let bypass = if prefs.tun {
             say("Preparing the tunnel…".into());
-            match tun::bypass_list(&bridge, &inst).await {
+            let r: Result<Vec<String>, String> = match &active {
+                Active::Tor(inst) => tun::bypass_list(&bridge, inst).await,
+                Active::Opera(i) => Ok(i.bypass_cidrs()),
+                Active::Veepn(i) => Ok(i.bypass_cidrs()),
+                Active::Aether(i) | Active::Psiphon(i) => Ok(i.bypass_cidrs()),
+            };
+            match r {
                 Ok(b) => b,
                 Err(e) => {
-                    inst.stop().await;
+                    active.stop(false).await;
                     return Err(e);
                 }
             }
         } else {
             Vec::new()
         };
-        finish(prefs, Active::Tor(inst), port, bypass, tun::Verify::Tor, note, store, say).await
-    }
-
-    async fn connect_opera(prefs: Prefs, store: &Store, say: Say<'_>) -> Result<String, String> {
-        // `.ir` direct connections would loop back into the tunnel, so that bypass is system-proxy only.
-        let (inst, via_tor) = super::start_opera(store, prefs.bypass_ir && !prefs.tun, say).await?;
-        let port = inst.socks_port;
-        say("Checking the connection…".into());
-        let ms = match opera::verify(port).await {
-            Ok(d) => d,
-            Err(e) => {
-                inst.stop().await;
-                return Err(e);
-            }
-        };
-        let note = format!("{} · check {} ms{}", inst.label(), ms.as_millis(), if via_tor { " · servers found via Tor" } else { "" });
-        let bypass = if prefs.tun {
-            say("Preparing the tunnel…".into());
-            inst.bypass_cidrs()
-        } else {
-            Vec::new()
-        };
-        finish(prefs, Active::Opera(inst), port, bypass, tun::Verify::Generic, note, store, say).await
-    }
-
-    async fn connect_veepn(prefs: Prefs, store: &Store, say: Say<'_>) -> Result<String, String> {
-        // `.ir` direct connections would loop back into the tunnel, so that bypass is system-proxy only.
-        let (inst, via_tor) = super::start_veepn(store, prefs.bypass_ir && !prefs.tun, say).await?;
-        let port = inst.socks_port;
-        say("Checking the connection…".into());
-        let ms = match veepn::verify(port).await {
-            Ok(d) => d,
-            Err(e) => {
-                inst.stop().await;
-                return Err(e);
-            }
-        };
-        let note = format!("{} · check {} ms{}", inst.label(), ms.as_millis(), if via_tor { " · servers found via Tor" } else { "" });
-        let bypass = if prefs.tun {
-            say("Preparing the tunnel…".into());
-            inst.bypass_cidrs()
-        } else {
-            Vec::new()
-        };
-        finish(prefs, Active::Veepn(inst), port, bypass, tun::Verify::Generic, note, store, say).await
+        let verify = if check == Check::Tor { tun::Verify::Tor } else { tun::Verify::Generic };
+        finish(Prefs { kind, ..prefs }, active, port, bypass, verify, note, &store, say).await
     }
 
     /// Same last step for all engines: system proxy or TUN, pointed at the engine's SOCKS port.
@@ -979,6 +1112,7 @@ mod imp {
     pub async fn disconnect() {
         super::SOCKS.store(0, std::sync::atomic::Ordering::Relaxed);
         super::LIVE_KIND.store(255, std::sync::atomic::Ordering::Relaxed);
+        super::auto::stop_all().await;
         share::stop().await;
         super::meter::stop();
         sysproxy::disable(&Store::open());

@@ -2,7 +2,7 @@
 name = "x-vpn"
 version = "0.1.0"
 edition = "2021"
-description = "One-button Tor / Opera VPN client (Dioxus)"
+description = "One-button Tor / Opera / VeePN / Aether / Psiphon VPN client (Dioxus)"
 license = "MIT"
 
 [dependencies]
@@ -46,6 +46,9 @@ embed-tor = []
 # Bake the elevated TUN helper (helper/ crate, built by CI -> sidecar/x-vpn-helper.bin; on Windows
 # also sidecar/wintun.dll) into the executable. Without it the helper is looked up next to the exe.
 embed-helper = []
+# Bake sidecar/aether-bundle.tar.gz (aether + pt/psiphon-tunnel-core, CI downloads it from the Aether release) into the
+# executable, unpacked on first run. On Android both ride in lib/<abi>/ (libAether.so, libPsiphon.so).
+embed-aether = []
 
 [profile.release]
 opt-level = "s"
