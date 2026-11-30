@@ -1,5 +1,6 @@
 package dev.dioxus.main
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
@@ -10,6 +11,9 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import android.webkit.WebViewClient
 
 /**
  * Static entry points the Rust side calls over JNI (src/platform.rs, module `android`).
@@ -142,6 +146,31 @@ object XVpn {
         }
     }
 
+
+    // ---- Firefox Account "Sign in with browser": a WebView replaces the desktop WebKitGTK/python helper ----
+    @Volatile private var fxaResult = ""      // {"email":..,"sessionToken":..} once FxA hands over the session
+    @Volatile private var fxaClosed = false   // the window was closed without a session
+    @Volatile internal var fxaActivity: Activity? = null
+
+    @JvmStatic fun fxaOpen(ctx: Context) {
+        fxaResult = ""
+        fxaClosed = false
+        val i = Intent(ctx, FxaSignInActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        ctx.startActivity(i)
+    }
+
+    @JvmStatic fun fxaResult(): String = fxaResult
+
+    @JvmStatic fun fxaClosed(): Boolean = fxaClosed
+
+    @JvmStatic fun fxaClose() {
+        val a = fxaActivity
+        if (a != null) a.runOnUiThread { try { a.finish() } catch (_: Exception) {} }
+    }
+
+    internal fun setFxaResult(r: String) { fxaResult = r }
+    internal fun setFxaClosed() { if (fxaResult.isEmpty()) fxaClosed = true }
+
     internal fun setPermission(ok: Boolean) { permission = if (ok) 1 else -1 }
     internal fun setFd(p: ParcelFileDescriptor?) { pfd = p }
     internal fun setError(e: String) { lastError = e }
@@ -221,5 +250,110 @@ class InstallReceiver : BroadcastReceiver() {
             PackageInstaller.STATUS_SUCCESS -> {}
             else -> XVpn.setError(intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "install failed")
         }
+    }
+}
+
+
+/**
+ * Hosts accounts.firefox.com as Firefox desktop's sync sign-in (same WebChannel protocol as the Linux
+ * WebKitGTK helper). The page handles codes and CAPTCHAs; only the `fxaccounts:login` session token is
+ * captured and handed to Rust through XVpn.fxaResult().
+ */
+class FxaSignInActivity : Activity() {
+    private var web: WebView? = null
+
+    private val hook = """(function(){
+  if(window.__xvpnFxAHooked || location.hostname !== 'accounts.firefox.com') return;
+  window.__xvpnFxAHooked = true;
+  var last='', lastAt=0;
+  function send(e){try{
+    var d=e.detail; if(typeof d==='string') d=JSON.parse(d);
+    if(!d||!d.message) return;
+    var p=JSON.stringify(d), n=Date.now();
+    if(p===last && n-lastAt<80) return;
+    last=p; lastAt=n;
+    window.xvpnfxa.postMessage(p);
+  }catch(_){}}
+  window.addEventListener('WebChannelMessageToChrome', send);
+  document.addEventListener('WebChannelMessageToChrome', send);
+  window.__xvpnFxAReply=function(id,messageId,command,data){
+    var d={id:id,message:{messageId:messageId,command:command,data:data}};
+    var ev;
+    try{ev=new CustomEvent('WebChannelMessageToContent',{detail:d});}catch(_){ev=document.createEvent('CustomEvent');ev.initCustomEvent('WebChannelMessageToContent',true,true,d);}
+    window.dispatchEvent(ev);
+    document.dispatchEvent(ev);
+  };
+})();"""
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        XVpn.fxaActivity = this
+        val w = WebView(this)
+        web = w
+        w.settings.javaScriptEnabled = true
+        w.settings.domStorageEnabled = true
+        w.settings.userAgentString = "Mozilla/5.0 (X11; Linux x86_64; rv:145.0) Gecko/20100101 Firefox/145.0"
+        w.addJavascriptInterface(Bridge(), "xvpnfxa")
+        w.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                view.evaluateJavascript(hook, null)
+            }
+            override fun onPageFinished(view: WebView, url: String?) {
+                view.evaluateJavascript(hook, null)
+            }
+        }
+        setContentView(w)
+        w.loadUrl("https://accounts.firefox.com/?context=fx_desktop_v3&service=sync&action=email")
+    }
+
+    private fun jsLiteral(v: Any?): String = when (v) {
+        null, org.json.JSONObject.NULL -> "null"
+        is String -> org.json.JSONObject.quote(v)
+        else -> v.toString()
+    }
+
+    private fun reply(ident: String, mid: Any?, command: String, data: org.json.JSONObject) {
+        val js = "window.__xvpnFxAReply(" + jsLiteral(ident) + "," + jsLiteral(mid) + "," +
+            jsLiteral(command) + "," + data.toString() + ");"
+        runOnUiThread { web?.evaluateJavascript(js, null) }
+    }
+
+    private inner class Bridge {
+        @JavascriptInterface
+        fun postMessage(payload: String) {
+            try {
+                val event = org.json.JSONObject(payload)
+                val ident = event.optString("id", "")
+                if (ident.isEmpty()) return
+                val msg = event.optJSONObject("message") ?: return
+                val command = msg.optString("command", "")
+                val mid = msg.opt("messageId")
+                val data = msg.optJSONObject("data") ?: org.json.JSONObject()
+                when (command) {
+                    "fxaccounts:fxa_status" -> reply(ident, mid, command,
+                        org.json.JSONObject().put("capabilities", org.json.JSONObject()).put("signedInUser", org.json.JSONObject.NULL))
+                    "fxaccounts:can_link_account" -> reply(ident, mid, command, org.json.JSONObject().put("ok", true))
+                    "fxaccounts:login", "fxaccounts:oauth_login" -> {
+                        val token = data.optString("sessionToken", data.optString("token", ""))
+                        val email = data.optString("email", "")
+                        if (Regex("^[0-9a-f]{64}$").matches(token)) {
+                            // Keep the window open: Rust waits until FxA confirms the session (code / link on the page).
+                            if (XVpn.fxaResult().isEmpty()) {
+                                XVpn.setFxaResult(org.json.JSONObject().put("email", email).put("sessionToken", token).toString())
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    override fun onDestroy() {
+        XVpn.setFxaClosed()
+        XVpn.fxaActivity = null
+        web?.let { it.removeJavascriptInterface("xvpnfxa"); it.destroy() }
+        web = null
+        super.onDestroy()
     }
 }

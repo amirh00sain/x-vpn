@@ -252,4 +252,39 @@ pub mod android {
             Ok(out)
         })
     }
+
+    /// Opens the Firefox Account sign-in WebView activity (`XVpn.fxaOpen`).
+    pub fn fxa_open() -> Result<(), String> {
+        with_env(|env, act| {
+            let cls = app_class(env, act)?;
+            env.call_static_method(&cls, "fxaOpen", "(Landroid/content/Context;)V", &[JValue::Object(act)])?
+                .v()
+        })
+    }
+
+    /// `{"email":..,"sessionToken":..}` once FxA handed over the session, else "".
+    pub fn fxa_result() -> Result<String, String> {
+        with_env(|env, act| {
+            let cls = app_class(env, act)?;
+            let s = env.call_static_method(&cls, "fxaResult", "()Ljava/lang/String;", &[])?.l()?;
+            let out: String = env.get_string(&JString::from(s))?.into();
+            Ok(out)
+        })
+    }
+
+    /// True when the sign-in window was closed without a session.
+    pub fn fxa_closed() -> Result<bool, String> {
+        with_env(|env, act| {
+            let cls = app_class(env, act)?;
+            env.call_static_method(&cls, "fxaClosed", "()Z", &[])?.z()
+        })
+    }
+
+    /// Closes the sign-in window (tokens are saved, or the sign-in was cancelled).
+    pub fn fxa_close() -> Result<(), String> {
+        with_env(|env, act| {
+            let cls = app_class(env, act)?;
+            env.call_static_method(&cls, "fxaClose", "()V", &[])?.v()
+        })
+    }
 }

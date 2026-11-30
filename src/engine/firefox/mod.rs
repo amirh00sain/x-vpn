@@ -404,6 +404,7 @@ async fn run(s: Arc<SignInSession>, root: PathBuf, email: String, password: Stri
 }
 
 /// The WebKit host used by the browser sign-in. Embedded so an AppImage / portable exe stays one file.
+#[cfg(not(target_os = "android"))]
 const BROWSER_SIGNIN_PY: &str = include_str!("browser_signin.py");
 
 /// Arman's browser sign-in: the page handles codes and CAPTCHAs; we only need its session token, then wait for
@@ -426,6 +427,42 @@ async fn run_browser(s: Arc<SignInSession>, root: PathBuf) {
     }
 }
 
+#[cfg(target_os = "android")]
+async fn browser_flow(s: &Arc<SignInSession>, root: &Path) -> Result<String, FlowErr> {
+    // No python3 / WebKitGTK on Android: the Kotlin FxaSignInActivity (a WebView) does the same job.
+    crate::platform::android::fxa_open().map_err(|e| FlowErr::Message(format!("Can't open the sign-in window ({e})")))?;
+    let started = Instant::now();
+    let (email, session_token) = loop {
+        if started.elapsed() >= Duration::from_secs(15 * 60) {
+            let _ = crate::platform::android::fxa_close();
+            return Err(FlowErr::TimedOut);
+        }
+        if let Ok(r) = crate::platform::android::fxa_result() {
+            if !r.is_empty() {
+                if let Ok(v) = serde_json::from_str::<Value>(&r) {
+                    if let (Some(em), Some(tok)) = (v["email"].as_str(), v["sessionToken"].as_str()) {
+                        break (em.to_string(), tok.to_string());
+                    }
+                }
+            }
+        }
+        if matches!(crate::platform::android::fxa_closed(), Ok(true)) {
+            return Err(FlowErr::Message("The sign-in window was closed before FxA handed over the session".into()));
+        }
+        tokio::select! {
+            _ = sleep(Duration::from_millis(500)) => {}
+            _ = cancelled(s) => {
+                let _ = crate::platform::android::fxa_close();
+                return Err(FlowErr::Cancelled);
+            }
+        }
+    };
+    let r = browser_finish(s, root, email, session_token).await;
+    let _ = crate::platform::android::fxa_close();
+    r
+}
+
+#[cfg(not(target_os = "android"))]
 async fn browser_flow(s: &Arc<SignInSession>, root: &Path) -> Result<String, FlowErr> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
@@ -470,6 +507,15 @@ async fn browser_flow(s: &Arc<SignInSession>, root: &Path) -> Result<String, Flo
         }
     };
 
+    let r = browser_finish(s, root, email, session_token).await;
+    // Tokens are saved (or the sign-in failed): close the browser window.
+    drop(child);
+    err_task.abort();
+    r
+}
+
+/// Shared by the desktop and Android windows: waits for FxA to confirm the session, mints the offline OAuth tokens, saves them.
+async fn browser_finish(s: &Arc<SignInSession>, root: &Path, email: String, session_token: String) -> Result<String, FlowErr> {
     set(s, SignInStep::Working, "Waiting for the sign-in to be confirmed in the browser…", "", "", "");
     if let Ok(mut g) = s.state.try_lock() {
         g.email = email.clone();
@@ -518,9 +564,6 @@ async fn browser_flow(s: &Arc<SignInSession>, root: &Path) -> Result<String, Flo
         expires_in: Duration::from_secs(tok.expires_in.max(0) as u64),
     };
     save_account(root, &account, true);
-    // Tokens are saved: close the browser window.
-    drop(child);
-    err_task.abort();
     Ok(email)
 }
 
