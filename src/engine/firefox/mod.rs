@@ -8,6 +8,8 @@
 //!   3. tests the servers in parallel and keeps the working ones, fastest first,
 //!   4. listens on a random 127.0.0.1 SOCKS5 port; the pass is renewed in the background.
 
+#[cfg(all(target_os = "linux", feature = "desktop"))]
+pub(crate) mod browser;
 mod fxa;
 mod guardian;
 mod serverlist;
@@ -124,7 +126,14 @@ fn load_account(store_root: &Path) -> (Account, bool) {
 
 fn save_account(store_root: &Path, a: &Account, is_own: bool) {
     let path = if is_own { own_account_path(store_root) } else { default_cache_path(store_root) };
-    let _ = std::fs::write(path, a.to_json().to_string());
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, a.to_json().to_string()).is_ok() {
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::rename(tmp, path);
+    }
 }
 
 // ------------------------------------------------------------------------------------------- sign-in flow
@@ -162,6 +171,13 @@ pub async fn verify_code(store_root: &Path, code: &str) -> Result<(), String> {
     let Pending { email, session_token } = PENDING.lock().map_err(|_| "internal error")?.take().ok_or("No sign-in is in progress")?;
     fxa::verify_session_code(&session_token, code, None).await?;
     finish_signed_in(store_root, &email, &session_token).await
+}
+
+pub async fn finish_browser_login(store_root: &Path, email: &str, session_token: &str) -> Result<(), String> {
+    if !email.contains('@') || session_token.len() != 64 || !session_token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Mozilla returned an invalid sign-in session".into());
+    }
+    finish_signed_in(store_root, email, session_token).await
 }
 
 async fn finish_signed_in(store_root: &Path, email: &str, session_token: &str) -> Result<(), String> {

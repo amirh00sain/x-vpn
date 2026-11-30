@@ -107,3 +107,21 @@ location at once; the public IP under the button refreshes. Fail-over keeps work
 
 > TUN mode was removed on desktop (the elevated helper, the kill switch and the "Testing the tunnel" step are gone);
 > the system proxy is the only desktop mode. Android keeps its VpnService.
+
+### Firefox Account browser sign-in on Arch Linux
+
+The Firefox settings panel includes **Sign in with browser**. It opens Mozilla's own
+`accounts.firefox.com` page in a small WebKitGTK window, so email verification and
+CAPTCHA remain on Mozilla's page. The app receives only the Firefox Account WebChannel
+session needed to exchange for OAuth credentials; it does not read or display arbitrary
+browser cookies or expose token values.
+
+Install the Linux runtime dependencies on Arch:
+
+```bash
+sudo pacman -S --needed webkit2gtk-4.1 python-gobject
+```
+
+The browser helper is embedded in the executable and written with owner-only permissions
+under the X-VPN data directory when first used. OAuth credentials are stored with mode
+`0600` on Unix.

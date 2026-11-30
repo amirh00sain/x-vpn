@@ -782,7 +782,7 @@ pub fn aether_prepare(via: Option<u16>) {
         return;
     }
     let h = rt().spawn(aether::prepare(via));
-    aether::set_prep(h.abort_handle());
+    aether::set_prep(h);
 }
 
 /// After any successful connect: whatever Aether still lacks is registered through the live connection.
@@ -816,6 +816,18 @@ pub async fn firefox_login(email: String, password: String) -> Result<FirefoxLog
 /// Step 2: the code FxA emailed. On success this account is used instead of the app's default from now on.
 pub async fn firefox_verify_code(code: String) -> Result<(), String> {
     rt().spawn(async move { firefox::verify_code(store::Store::open().root(), &code).await }).await.map_err(|e| format!("Internal error: {e}"))?
+}
+
+#[cfg(all(target_os = "linux", feature = "desktop"))]
+pub async fn firefox_browser_login() -> Result<(), String> {
+    let root = store::Store::open().root().to_path_buf();
+    rt().spawn(async move { firefox::browser::login(&root).await })
+        .await.map_err(|e| format!("Internal error: {e}"))?
+}
+
+#[cfg(not(all(target_os = "linux", feature = "desktop")))]
+pub async fn firefox_browser_login() -> Result<(), String> {
+    Err("Browser sign-in is currently available only on Linux desktop builds".into())
 }
 
 /// Forgets the account signed in here; the app's built-in default account is used again.

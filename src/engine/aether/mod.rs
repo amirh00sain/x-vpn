@@ -680,7 +680,7 @@ impl Instance {
     /// Type "Aether": plain WireGuard / MASQUE first, straight away; when none of them carries traffic the
     /// tuning stages take over (h2 / h3 with fragmenting, SNI, ECH, WARP in WARP, WARP through Psiphon).
     pub async fn start(store: &Store, scanner: bool, say: Say<'_>) -> Result<Instance, String> {
-        cancel_prepare();
+        cancel_prepare().await;
         bins(store).await?;
         if !has_masque(store) || !has_wg(store) {
             say("Registering Aether…".into());
@@ -713,7 +713,7 @@ impl Instance {
     /// Settings go to Psiphon's CDN scan; if the automatic attempt fails and entries exist, a second attempt
     /// uses fronted meek only.
     pub async fn start_psiphon(store: &Store, say: Say<'_>) -> Result<Instance, String> {
-        cancel_prepare();
+        cancel_prepare().await;
         let bins = bins(store).await?;
         let front = Front::load(store);
         let modes: &[&str] = if front.is_empty() { &["auto"] } else { &["auto", "cdn"] };
@@ -812,7 +812,10 @@ pub(super) async fn register(store: &Store, via: Option<u16>, say: Say<'_>) -> R
 }
 
 static BUSY: AtomicBool = AtomicBool::new(false);
-static PREP: Mutex<Option<tokio::task::AbortHandle>> = Mutex::new(None);
+// Keep the JoinHandle, not just its AbortHandle: connect/scan must wait until the
+// background bootstrap future has been dropped (and its Psiphon child has received
+// kill_on_drop) before opening the same BoltDB from another process.
+static PREP: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
 
 struct BusyGuard;
 impl BusyGuard {
@@ -831,18 +834,24 @@ pub fn busy() -> bool {
     BUSY.load(Ordering::Relaxed)
 }
 
-pub fn set_prep(h: tokio::task::AbortHandle) {
+pub fn set_prep(h: tokio::task::JoinHandle<()>) {
     if let Ok(mut g) = PREP.lock() {
         *g = Some(h);
     }
 }
 
-/// Stops a background registration (a connect needs the data directories and the CPU).
-pub fn cancel_prepare() {
-    if let Ok(mut g) = PREP.lock() {
-        if let Some(h) = g.take() {
-            h.abort();
-        }
+/// Stops background registration and waits for cancellation to finish before another
+/// Psiphon process can open the same BoltDB. BoltDB uses an exclusive file lock; starting
+/// a foreground Psiphon child immediately after aborting the bootstrap can otherwise
+/// race the old child while its process is still exiting, producing OpenDB timeouts.
+pub async fn cancel_prepare() {
+    let pending = PREP.lock().ok().and_then(|mut g| g.take());
+    if let Some(h) = pending {
+        h.abort();
+        let _ = h.await;
+        // Child::kill_on_drop sends SIGKILL on cancellation; give the OS a moment to
+        // release the datastore lock before launching the next tunnel-core process.
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
     BUSY.store(false, Ordering::Relaxed);
 }

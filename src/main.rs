@@ -1111,6 +1111,7 @@ enum FirefoxStage {
     Idle,
     NeedCode,
     Busy,
+    BrowserBusy,
 }
 
 /// Settings -> Firefox accordion (closed by default): sign in with a Firefox Account, or leave it signed
@@ -1177,7 +1178,7 @@ fn FirefoxBox() -> Element {
                             div { class: "addrow",
                                 input { r#type: "password", placeholder: "Password", value: "{password}",
                                     oninput: move |e| password.set(e.value()) }
-                                button { class: "add", disabled: stage() == FirefoxStage::Busy, onclick: move |_| {
+                                button { class: "add", disabled: stage() == FirefoxStage::Busy || stage() == FirefoxStage::BrowserBusy, onclick: move |_| {
                                     let (em, pw) = (email(), password());
                                     if em.trim().is_empty() || pw.is_empty() { err.set("Enter an email and password".into()); return; }
                                     stage.set(FirefoxStage::Busy);
@@ -1193,6 +1194,23 @@ fn FirefoxBox() -> Element {
                                         }
                                     });
                                 }, "Sign in" }
+                            }
+                            button { class: "add", disabled: stage() == FirefoxStage::Busy || stage() == FirefoxStage::BrowserBusy,
+                                onclick: move |_| {
+                                    stage.set(FirefoxStage::BrowserBusy);
+                                    err.set("Opening Mozilla's secure sign-in window…".into());
+                                    spawn(async move {
+                                        match engine::firefox_browser_login().await {
+                                            Ok(()) => {
+                                                signed_in.set(engine::firefox_signed_in_email());
+                                                stage.set(FirefoxStage::Idle);
+                                                err.set(String::new());
+                                            }
+                                            Err(e) => { err.set(e); stage.set(FirefoxStage::Idle); }
+                                        }
+                                    });
+                                },
+                                if stage() == FirefoxStage::BrowserBusy { "Waiting for Firefox…" } else { "Sign in with browser" }
                             }
                             a { href: "https://accounts.firefox.com/signup",
                                 onclick: move |e| { e.prevent_default(); platform::open_url("https://accounts.firefox.com/signup"); },
