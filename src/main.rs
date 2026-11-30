@@ -6,7 +6,7 @@ mod engine;
 mod ipc;
 mod platform;
 
-use engine::{AScan, AutoRow, AutoState, FirefoxLoginStep, Kind, Prefs, Reg, Release, ScanBest, Status};
+use engine::{AScan, AutoRow, AutoState, Kind, Prefs, Reg, Release, ScanBest, Status};
 
 // The stylesheet is compiled into the executable. `asset!()` would put it in an `assets/` folder next to the
 // exe, and the portable exe / AppImage copy only the binary, which left the app completely unstyled.
@@ -1106,26 +1106,34 @@ fn pill(ok: bool, busy: bool) -> &'static str {
     }
 }
 
-#[derive(Clone, PartialEq)]
-enum FirefoxStage {
-    Idle,
-    NeedCode,
-    Busy,
-    BrowserBusy,
-}
-
-/// Settings -> Firefox accordion (closed by default): sign in with a Firefox Account, or leave it signed
-/// out to keep using the app's built-in default account. Signing in here switches to that account for
-/// every future connect, until "Sign out" is tapped.
+/// Settings -> Firefox accordion (closed by default). The sign-in is the same state machine Arman VPN uses:
+/// email + password, then whatever FxA asks for — an emailed code, an authenticator code, an unblock code, a
+/// confirmation link, or an image CAPTCHA shown right here. Leaving it signed out keeps the built-in account.
 #[component]
 fn FirefoxBox() -> Element {
     let mut open = use_signal(|| false);
     let mut signed_in = use_signal(engine::firefox_signed_in_email);
-    let mut stage = use_signal(|| FirefoxStage::Idle);
+    let mut view = use_signal(engine::firefox_signin_state);
     let mut email = use_signal(String::new);
     let mut password = use_signal(String::new);
-    let mut code = use_signal(String::new);
+    let mut answer = use_signal(String::new);
     let mut err = use_signal(String::new);
+
+    // FxA can ask for a code / CAPTCHA at any moment; keep the dialog in sync with the background sign-in.
+    use_future(move || async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let v = engine::firefox_signin_state();
+            if let Some(ref s) = v {
+                if s.step == engine::SignInStep::Done {
+                    signed_in.set(engine::firefox_signed_in_email());
+                }
+            }
+            if *view.peek() != v {
+                view.set(v);
+            }
+        }
+    });
 
     let sub = match signed_in() {
         Some(e) => format!("Signed in as {e}"),
@@ -1140,81 +1148,113 @@ fn FirefoxBox() -> Element {
             }
             if open() {
                 div { class: "accb",
-                    match (signed_in(), stage()) {
-                        (Some(e), _) => rsx! {
-                            small { "Connecting with Firefox uses {e}'s account instead of the default one." }
-                            button { class: "add", onclick: move |_| {
-                                engine::firefox_sign_out();
-                                signed_in.set(None);
-                                stage.set(FirefoxStage::Idle);
-                            }, "Sign out, use the default account" }
-                        },
-                        (None, FirefoxStage::NeedCode) => rsx! {
-                            small { "Enter the code Firefox emailed to {email}." }
-                            div { class: "addrow",
-                                input { r#type: "text", placeholder: "Confirmation code", value: "{code}",
-                                    oninput: move |e| code.set(e.value()) }
-                                button { class: "add", disabled: stage() == FirefoxStage::Busy, onclick: move |_| {
-                                    let c = code();
-                                    stage.set(FirefoxStage::Busy);
-                                    spawn(async move {
-                                        match engine::firefox_verify_code(c).await {
-                                            Ok(()) => {
-                                                signed_in.set(engine::firefox_signed_in_email());
-                                                stage.set(FirefoxStage::Idle);
-                                                err.set(String::new());
-                                            }
-                                            Err(e) => { err.set(e); stage.set(FirefoxStage::NeedCode); }
-                                        }
-                                    });
-                                }, "Verify" }
-                            }
-                        },
-                        (None, _) => rsx! {
-                            div { class: "addrow",
-                                input { r#type: "text", placeholder: "Firefox Account email", value: "{email}",
-                                    oninput: move |e| email.set(e.value()) }
-                            }
-                            div { class: "addrow",
-                                input { r#type: "password", placeholder: "Password", value: "{password}",
-                                    oninput: move |e| password.set(e.value()) }
-                                button { class: "add", disabled: stage() == FirefoxStage::Busy || stage() == FirefoxStage::BrowserBusy, onclick: move |_| {
-                                    let (em, pw) = (email(), password());
-                                    if em.trim().is_empty() || pw.is_empty() { err.set("Enter an email and password".into()); return; }
-                                    stage.set(FirefoxStage::Busy);
-                                    spawn(async move {
-                                        match engine::firefox_login(em, pw).await {
-                                            Ok(FirefoxLoginStep::NeedCode) => { err.set(String::new()); stage.set(FirefoxStage::NeedCode); }
-                                            Ok(FirefoxLoginStep::Done) => {
-                                                signed_in.set(engine::firefox_signed_in_email());
-                                                stage.set(FirefoxStage::Idle);
-                                                err.set(String::new());
-                                            }
-                                            Err(e) => { err.set(e); stage.set(FirefoxStage::Idle); }
-                                        }
-                                    });
-                                }, "Sign in" }
-                            }
-                            button { class: "add", disabled: stage() == FirefoxStage::Busy || stage() == FirefoxStage::BrowserBusy,
-                                onclick: move |_| {
-                                    stage.set(FirefoxStage::BrowserBusy);
-                                    err.set("Opening Mozilla's secure sign-in window…".into());
-                                    spawn(async move {
-                                        match engine::firefox_browser_login().await {
-                                            Ok(()) => {
-                                                signed_in.set(engine::firefox_signed_in_email());
-                                                stage.set(FirefoxStage::Idle);
-                                                err.set(String::new());
-                                            }
-                                            Err(e) => { err.set(e); stage.set(FirefoxStage::Idle); }
-                                        }
-                                    });
+                    match view() {
+                        None => rsx! {
+                            match signed_in() {
+                                Some(e) => rsx! {
+                                    small { "Connecting with Firefox uses {e}'s account instead of the default one." }
+                                    button { class: "add", onclick: move |_| {
+                                        engine::firefox_sign_out();
+                                        engine::firefox_signin_clear();
+                                        signed_in.set(None);
+                                        view.set(None);
+                                    }, "Sign out, use the default account" }
                                 },
-                                if stage() == FirefoxStage::BrowserBusy { "Waiting for Firefox…" } else { "Sign in with browser" }
+                                None => rsx! {
+                                    div { class: "addrow",
+                                        input { r#type: "text", placeholder: "Firefox Account email", value: "{email}",
+                                            oninput: move |e| email.set(e.value()) }
+                                    }
+                                    div { class: "addrow",
+                                        input { r#type: "password", placeholder: "Password", value: "{password}",
+                                            oninput: move |e| password.set(e.value()) }
+                                        button { class: "add", onclick: move |_| {
+                                            let (em, pw) = (email(), password());
+                                            if em.trim().is_empty() || pw.is_empty() { err.set("Enter an email and password".into()); return; }
+                                            match engine::firefox_signin_start(em, pw) {
+                                                Ok(_) => err.set(String::new()),
+                                                Err(e) => err.set(e),
+                                            }
+                                        }, "Sign in" }
+                                    }
+                                    a { href: "https://accounts.firefox.com/signup",
+                                        onclick: move |e| { e.prevent_default(); platform::open_url("https://accounts.firefox.com/signup"); },
+                                        small { "Don't have a Firefox Account? Create one" }
+                                    }
+                                },
                             }
-                            a { href: "https://accounts.firefox.com/signup",
-                                onclick: move |e| { e.prevent_default(); platform::open_url("https://accounts.firefox.com/signup"); },
-                                small { "Don't have a Firefox Account? Create one" }
+                        },
+                        Some(v) => rsx! {
+                            match v.step {
+                                engine::SignInStep::Working => rsx! {
+                                    small { "{v.message}" }
+                                    button { class: "add", onclick: move |_| { engine::firefox_signin_cancel(); }, "Cancel" }
+                                },
+                                engine::SignInStep::NeedEmailCode
+                                | engine::SignInStep::NeedTotp
+                                | engine::SignInStep::NeedUnblockCode
+                                | engine::SignInStep::NeedCaptcha
+                                | engine::SignInStep::NeedEmailLink => rsx! {
+                                    small { "{v.message}" }
+                                    if !v.error.is_empty() { small { class: "nwarn", style: "color:var(--red)", "{v.error}" } }
+                                    if v.captcha.starts_with("data:image/") {
+                                        img {
+                                            class: "captcha",
+                                            src: "{v.captcha}",
+                                            alt: "CAPTCHA",
+                                            style: "display:block;max-width:100%;border-radius:8px;margin:6px 0",
+                                        }
+                                    }
+                                    if v.step != engine::SignInStep::NeedEmailLink {
+                                        div { class: "addrow",
+                                            input {
+                                                r#type: "text",
+                                                placeholder: match v.step {
+                                                    engine::SignInStep::NeedCaptcha => "Characters in the image",
+                                                    engine::SignInStep::NeedTotp => "Authenticator code",
+                                                    engine::SignInStep::NeedUnblockCode => "Unblock code",
+                                                    _ => "Confirmation code",
+                                                },
+                                                value: "{answer}",
+                                                oninput: move |e| answer.set(e.value()),
+                                            }
+                                        }
+                                    }
+                                    div { class: "addrow",
+                                        button { class: "add", onclick: move |_| {
+                                            let value = if v.step == engine::SignInStep::NeedEmailLink { "ok".to_string() } else { answer() };
+                                            if value.trim().is_empty() { err.set("Enter the answer".into()); return; }
+                                            match engine::firefox_signin_answer(value) {
+                                                Ok(()) => { answer.set(String::new()); err.set(String::new()); }
+                                                Err(e) => err.set(e),
+                                            }
+                                        },
+                                        if v.step == engine::SignInStep::NeedEmailLink { "I opened the link" } else { "Continue" }
+                                        }
+                                        button { class: "add", onclick: move |_| { engine::firefox_signin_cancel(); }, "Cancel" }
+                                    }
+                                },
+                                engine::SignInStep::Done => rsx! {
+                                    small { "Account added — connecting with {v.email} from now on." }
+                                    button { class: "add", onclick: move |_| {
+                                        engine::firefox_sign_out();
+                                        engine::firefox_signin_clear();
+                                        signed_in.set(None);
+                                        view.set(None);
+                                    }, "Sign out, use the default account" }
+                                },
+                                engine::SignInStep::Failed => rsx! {
+                                    small { class: "nwarn", style: "color:var(--red)", "{v.error}" }
+                                    div { class: "addrow",
+                                        button { class: "add", onclick: move |_| { engine::firefox_signin_clear(); view.set(None); }, "Try again" }
+                                    }
+                                },
+                                engine::SignInStep::Cancelled => rsx! {
+                                    small { "Sign-in cancelled." }
+                                    div { class: "addrow",
+                                        button { class: "add", onclick: move |_| { engine::firefox_signin_clear(); view.set(None); }, "Sign in again" }
+                                    }
+                                },
                             }
                         },
                     }

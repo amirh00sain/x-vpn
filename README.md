@@ -78,10 +78,34 @@ x-vpn --quit
 Home, top right: a button switches between the dark theme and the light one (blue and white), with a circular reveal
 from the button. The choice is remembered.
 
-## Firefox account
+## Firefox account (Arman-style sign-in)
 
 `assets/firefox_default.json` is the built-in account (its refresh token renews the access token by itself). Signing in
 under Settings → Firefox replaces it until you sign out.
+
+The sign-in dialog follows the same state machine as Arman VPN (`core/internal/service/signin_flow.go`), in the
+background so the UI can keep polling it:
+
+| FxA asks for | Dialog step |
+| --- | --- |
+| emailed code | `need_email_code` (up to 5 tries, wrong-code errors stay on the prompt) |
+| authenticator code | `need_totp` (up to 5 tries) |
+| unusual sign-in | `need_unblock_code` — sends the code first, accepts up to 5 tries |
+| confirmation link | `need_email_link` — press **I opened the link** |
+| Fastly image CAPTCHA | `need_captcha` — the image is displayed in the dialog, the answer goes back into the challenge solver |
+
+Also ported: FxA's typed errno handling (`no_account`, `wrong_password`, `no_password`, `too_many_attempts`,
+`blocked`, `token_blocked`, `network`, ...), the email letter-case correction (`originalLoginEmail`), the plain-login
+fallback for servers that reject `verificationMethod`, Persian/Arabic-Indic digit normalization of pasted codes, a
+15-minute sign-in deadline, and destroying the temporary sign-in session once the OAuth tokens are saved. Fastly's
+proof-of-work / PAT / metrics challenges are still solved automatically; the image CAPTCHA is now answered by the person.
+
+### Psiphon
+
+Psiphon's datastore lock could make `TryDatastoreOpenDB` time out and kill `psiphon-tunnel-core` before it was ready
+(a stale lock from the previous run, or two processes sharing one data folder). Each launch now gets a fresh
+`aether/psiphon/run-<pid>-<n>` directory and old runs' directories are cleaned up, so a connect and a background
+bootstrap can never contend for the same database.
 
 ## Bridge scanner (Settings → Turn on scanner)
 
@@ -107,21 +131,3 @@ location at once; the public IP under the button refreshes. Fail-over keeps work
 
 > TUN mode was removed on desktop (the elevated helper, the kill switch and the "Testing the tunnel" step are gone);
 > the system proxy is the only desktop mode. Android keeps its VpnService.
-
-### Firefox Account browser sign-in on Arch Linux
-
-The Firefox settings panel includes **Sign in with browser**. It opens Mozilla's own
-`accounts.firefox.com` page in a small WebKitGTK window, so email verification and
-CAPTCHA remain on Mozilla's page. The app receives only the Firefox Account WebChannel
-session needed to exchange for OAuth credentials; it does not read or display arbitrary
-browser cookies or expose token values.
-
-Install the Linux runtime dependencies on Arch:
-
-```bash
-sudo pacman -S --needed webkit2gtk-4.1 python-gobject
-```
-
-The browser helper is embedded in the executable and written with owner-only permissions
-under the X-VPN data directory when first used. OAuth credentials are stored with mode
-`0600` on Unix.

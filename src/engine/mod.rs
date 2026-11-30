@@ -782,7 +782,7 @@ pub fn aether_prepare(via: Option<u16>) {
         return;
     }
     let h = rt().spawn(aether::prepare(via));
-    aether::set_prep(h);
+    aether::set_prep(h.abort_handle());
 }
 
 /// After any successful connect: whatever Aether still lacks is registered through the live connection.
@@ -802,32 +802,33 @@ pub fn firefox_signed_in_email() -> Option<String> {
     firefox::signed_in_email(store::Store::open().root())
 }
 
-pub use firefox::LoginStep as FirefoxLoginStep;
+pub use firefox::{SignInStep, SignInView};
 
-/// Step 1 of Settings -> Firefox -> sign in: email + password. `NeedCode` means FxA emailed a
-/// confirmation code; call `firefox_verify_code` with it next. Does not fall back to Tor (see
-/// `firefox::start_login`'s doc comment).
-pub async fn firefox_login(email: String, password: String) -> Result<FirefoxLoginStep, String> {
-    rt().spawn(async move { firefox::start_login(store::Store::open().root(), &email, &password).await })
-        .await
-        .map_err(|e| format!("Internal error: {e}"))?
+/// Starts Arman-style Firefox Account sign-in: email + password, then the dialog follows FxA's prompts (email
+/// code, authenticator code, unblock code, confirmation link or an image CAPTCHA). The whole flow runs on the
+/// engine runtime; the UI polls `firefox_signin_state()` and answers with `firefox_signin_answer()`.
+pub fn firefox_signin_start(email: String, password: String) -> Result<SignInView, String> {
+    firefox::start_login(store::Store::open().root(), &email, &password)
 }
 
-/// Step 2: the code FxA emailed. On success this account is used instead of the app's default from now on.
-pub async fn firefox_verify_code(code: String) -> Result<(), String> {
-    rt().spawn(async move { firefox::verify_code(store::Store::open().root(), &code).await }).await.map_err(|e| format!("Internal error: {e}"))?
+/// The current sign-in step (including the CAPTCHA image when FxA asks for one).
+pub fn firefox_signin_state() -> Option<SignInView> {
+    firefox::signin_state()
 }
 
-#[cfg(all(target_os = "linux", feature = "desktop"))]
-pub async fn firefox_browser_login() -> Result<(), String> {
-    let root = store::Store::open().root().to_path_buf();
-    rt().spawn(async move { firefox::browser::login(&root).await })
-        .await.map_err(|e| format!("Internal error: {e}"))?
+/// Delivers the person's answer to the current prompt.
+pub fn firefox_signin_answer(value: String) -> Result<(), String> {
+    firefox::answer(value)
 }
 
-#[cfg(not(all(target_os = "linux", feature = "desktop")))]
-pub async fn firefox_browser_login() -> Result<(), String> {
-    Err("Browser sign-in is currently available only on Linux desktop builds".into())
+/// Cancels an in-progress sign-in (also called when starting a new one).
+pub fn firefox_signin_cancel() {
+    firefox::cancel_signin()
+}
+
+/// Clears a finished sign-in from the dialog.
+pub fn firefox_signin_clear() {
+    firefox::clear_signin()
 }
 
 /// Forgets the account signed in here; the app's built-in default account is used again.

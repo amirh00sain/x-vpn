@@ -8,8 +8,6 @@
 //!   3. tests the servers in parallel and keeps the working ones, fastest first,
 //!   4. listens on a random 127.0.0.1 SOCKS5 port; the pass is renewed in the background.
 
-#[cfg(all(target_os = "linux", feature = "desktop"))]
-pub(crate) mod browser;
 mod fxa;
 mod guardian;
 mod serverlist;
@@ -126,71 +124,437 @@ fn load_account(store_root: &Path) -> (Account, bool) {
 
 fn save_account(store_root: &Path, a: &Account, is_own: bool) {
     let path = if is_own { own_account_path(store_root) } else { default_cache_path(store_root) };
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, a.to_json().to_string()).is_ok() {
-        #[cfg(unix)] {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        let _ = std::fs::rename(tmp, path);
-    }
+    let _ = std::fs::write(path, a.to_json().to_string());
 }
 
-// ------------------------------------------------------------------------------------------- sign-in flow
+// ------------------------------------------------------------------------------------- sign-in flow (Arman)
+//
+// The whole interactive sign-in is a background state machine, like Arman's `signin_flow.go`. Each time FxA
+// needs something from the person it publishes a `need_*` step and waits for `answer()`. The UI polls
+// `signin_state()` and shows the right prompt (including the image CAPTCHA, when Fastly asks for one).
 
-/// A sign-in waiting for the emailed code (`login` -> `verify_code`), kept in memory only.
-struct Pending {
-    email: String,
-    session_token: String,
-}
-static PENDING: std::sync::Mutex<Option<Pending>> = std::sync::Mutex::new(None);
-
-pub enum LoginStep {
-    /// FxA emailed a confirmation code; call `verify_code` with it.
-    NeedCode,
-    /// The account was already verified (rare for a fresh password sign-in); signed in immediately.
+/// Steps of a sign-in, the same vocabulary Arman's dashboard uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInStep {
+    Working,
+    NeedEmailCode,
+    NeedTotp,
+    NeedUnblockCode,
+    NeedCaptcha,
+    NeedEmailLink,
     Done,
+    Failed,
+    Cancelled,
 }
 
-/// Starts a sign-in with a Firefox Account's email + password. Does not go through Tor: this is an
-/// explicit, interactive action, so a network that blocks it should fail visibly rather than silently
-/// trying Tor underneath.
-pub async fn start_login(store_root: &Path, email: &str, password: &str) -> Result<LoginStep, String> {
-    let email = email.trim().to_string();
-    let r = fxa::login(&email, password, None).await?;
-    if r.verified {
-        finish_signed_in(store_root, &email, &r.session_token).await?;
-        return Ok(LoginStep::Done);
+impl SignInStep {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::NeedEmailCode => "need_email_code",
+            Self::NeedTotp => "need_totp",
+            Self::NeedUnblockCode => "need_unblock_code",
+            Self::NeedCaptcha => "need_captcha",
+            Self::NeedEmailLink => "need_email_link",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
     }
-    *PENDING.lock().map_err(|_| "internal error")? = Some(Pending { email, session_token: r.session_token });
-    Ok(LoginStep::NeedCode)
-}
-
-/// The code FxA emailed for `start_login`.
-pub async fn verify_code(store_root: &Path, code: &str) -> Result<(), String> {
-    let Pending { email, session_token } = PENDING.lock().map_err(|_| "internal error")?.take().ok_or("No sign-in is in progress")?;
-    fxa::verify_session_code(&session_token, code, None).await?;
-    finish_signed_in(store_root, &email, &session_token).await
-}
-
-pub async fn finish_browser_login(store_root: &Path, email: &str, session_token: &str) -> Result<(), String> {
-    if !email.contains('@') || session_token.len() != 64 || !session_token.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("Mozilla returned an invalid sign-in session".into());
+    pub fn needs_input(self) -> bool {
+        matches!(self, Self::NeedEmailCode | Self::NeedTotp | Self::NeedUnblockCode | Self::NeedCaptcha | Self::NeedEmailLink)
     }
-    finish_signed_in(store_root, email, session_token).await
 }
 
-async fn finish_signed_in(store_root: &Path, email: &str, session_token: &str) -> Result<(), String> {
-    let tok = fxa::oauth_token(session_token, None).await?;
-    let a = Account {
-        email: email.to_string(),
+/// What the UI sees of a sign-in. Never contains the password or any token.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignInView {
+    pub step: SignInStep,
+    pub email: String,
+    pub message: String,
+    pub error: String,
+    /// A stable identifier for the UI to translate (`wrong_code`, `blocked`, `network`, ...).
+    pub error_code: String,
+    /// A `data:image/...` URL, only during `NeedCaptcha`.
+    pub captcha: String,
+    /// Set once Mozilla accepted the email and password (only confirmations remain).
+    pub password_accepted: bool,
+}
+
+const SIGNIN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const MAX_ATTEMPTS: usize = 5;
+
+struct SignInSession {
+    state: tokio::sync::Mutex<SignInView>,
+    input_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    input_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<String>>,
+    cancel: watch::Sender<bool>,
+    started: Instant,
+}
+
+static SIGNIN: std::sync::Mutex<Option<Arc<SignInSession>>> = std::sync::Mutex::new(None);
+
+fn current() -> Option<Arc<SignInSession>> {
+    SIGNIN.lock().ok().and_then(|g| g.clone())
+}
+
+fn snapshot(s: &Arc<SignInSession>) -> SignInView {
+    s.state.try_lock().map(|g| g.clone()).unwrap_or_else(|_| SignInView {
+        step: SignInStep::Working,
+        email: String::new(),
+        message: String::new(),
+        error: String::new(),
+        error_code: String::new(),
+        captcha: String::new(),
+        password_accepted: false,
+    })
+}
+
+fn set(s: &Arc<SignInSession>, step: SignInStep, message: &str, error: &str, error_code: &str, captcha: &str) {
+    if let Ok(mut g) = s.state.try_lock() {
+        g.step = step;
+        g.message = message.to_string();
+        g.error = error.to_string();
+        g.error_code = error_code.to_string();
+        g.captcha = captcha.to_string();
+    }
+}
+
+/// Starts a sign-in in the background and returns its first view (`working`). Like Arman's direct sign-in it
+/// handles everything FxA asks for; a blocked sign-in can still be finished with a CAPTCHA in the dialog.
+pub fn start_login(store_root: &Path, email: &str, password: &str) -> Result<SignInView, String> {
+    let email = fxa::normalize_email(email);
+    if email.is_empty() || password.is_empty() {
+        return Err("Enter an email and password".into());
+    }
+    cancel_signin();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (cancel_tx, _) = watch::channel(false);
+    let s = Arc::new(SignInSession {
+        state: tokio::sync::Mutex::new(SignInView {
+            step: SignInStep::Working,
+            email: email.clone(),
+            message: "Signing in".into(),
+            error: String::new(),
+            error_code: String::new(),
+            captcha: String::new(),
+            password_accepted: false,
+        }),
+        input_tx: tx,
+        input_rx: tokio::sync::Mutex::new(rx),
+        cancel: cancel_tx,
+        started: Instant::now(),
+    });
+    if let Ok(mut g) = SIGNIN.lock() {
+        *g = Some(s.clone());
+    }
+    let root = store_root.to_path_buf();
+    let pw = password.to_string();
+    let task = s.clone();
+    super::rt().spawn(async move { run(task, root, email, pw).await });
+    Ok(snapshot(&s))
+}
+
+/// The current sign-in's view, if any. The UI polls this while the dialog is open.
+pub fn signin_state() -> Option<SignInView> {
+    current().as_ref().map(snapshot)
+}
+
+/// Delivers the person's answer (a code, CAPTCHA characters, or just "ok" for a confirmation link).
+pub fn answer(value: String) -> Result<(), String> {
+    let Some(s) = current() else { return Err("No sign-in is in progress".into()) };
+    if !snapshot(&s).step.needs_input() {
+        return Err("This sign-in is not waiting for input".into());
+    }
+    s.input_tx.send(value).map_err(|_| "This sign-in is no longer running".into())
+}
+
+/// Cancels the sign-in (the person closed the dialog, or pressed Cancel while FxA showed a CAPTCHA).
+pub fn cancel_signin() {
+    let old = SIGNIN.lock().ok().and_then(|mut g| g.take());
+    if let Some(s) = old {
+        let _ = s.cancel.send(true);
+        set(&s, SignInStep::Cancelled, "Sign-in cancelled", "", "", "");
+    }
+}
+
+/// Forgets the finished sign-in so the dialog goes back to the sign-in form.
+pub fn clear_signin() {
+    cancel_signin();
+}
+
+async fn cancelled(s: &Arc<SignInSession>) {
+    let mut rx = s.cancel.subscribe();
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Publishes a `need_*` step and waits for `answer()`, the sign-in's 15-minute deadline, or a cancel.
+async fn ask(s: &Arc<SignInSession>, step: SignInStep, message: String, error: &str, error_code: &str, captcha: &str) -> Result<String, FlowErr> {
+    if *s.cancel.borrow() {
+        return Err(FlowErr::Cancelled);
+    }
+    set(s, step, &message, error, error_code, captcha);
+    let deadline = tokio::time::Instant::from_std(s.started + SIGNIN_TIMEOUT);
+    let mut rx = s.input_rx.lock().await;
+    let value = tokio::select! {
+        v = rx.recv() => v.ok_or_else(|| FlowErr::Message("The sign-in dialog closed".into()))?,
+        _ = tokio::time::sleep_until(deadline) => return Err(FlowErr::TimedOut),
+        _ = cancelled(s) => return Err(FlowErr::Cancelled),
+    };
+    set(s, SignInStep::Working, "Checking", "", "", "");
+    Ok(value)
+}
+
+#[derive(Debug)]
+enum FlowErr {
+    Fxa(fxa::FxaError),
+    Cancelled,
+    TimedOut,
+    TooManyCodes,
+    TokenBlocked(String),
+    Message(String),
+}
+
+impl FlowErr {
+    /// Stable code for the UI, as in Arman's `signInFailure`.
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Fxa(e) => match e.errno() {
+                fxa::ERRNO_NO_ACCOUNT => "no_account",
+                fxa::ERRNO_WRONG_PASSWORD => "wrong_password",
+                fxa::ERRNO_THROTTLED => "too_many_attempts",
+                fxa::ERRNO_NO_PASSWORD => "no_password",
+                fxa::ERRNO_UNBLOCK_REJECTED | fxa::ERRNO_REQUEST_BLOCKED => "unblock_code_rejected",
+                _ if e.status() == 429 => "too_many_attempts",
+                _ if e.blocked() => "blocked",
+                _ if e.status() == 408 || matches!(e, fxa::FxaError::Net(_)) => "network",
+                _ => "",
+            },
+            Self::Cancelled => "",
+            Self::TimedOut => "timed_out",
+            Self::TooManyCodes => "too_many_codes",
+            Self::TokenBlocked(_) => "token_blocked",
+            Self::Message(_) => "",
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Self::Fxa(e) => match e.errno() {
+                fxa::ERRNO_NO_ACCOUNT => "No Firefox Account exists for this email.".into(),
+                fxa::ERRNO_WRONG_PASSWORD => "Incorrect password.".into(),
+                fxa::ERRNO_THROTTLED => "Too many attempts. Wait a while and try again.".into(),
+                fxa::ERRNO_NO_PASSWORD => "This account has no password: it was made with Google or Apple sign-in. Set one on accounts.firefox.com, then sign in with it.".into(),
+                fxa::ERRNO_UNBLOCK_REJECTED | fxa::ERRNO_REQUEST_BLOCKED => "The unblock code was not accepted.".into(),
+                _ if e.status() == 429 => "Too many attempts. Wait a while and try again.".into(),
+                _ if e.blocked() => "Mozilla's security check refused this sign-in from here. Try again, or sign in from a browser on accounts.firefox.com.".into(),
+                _ => e.message(),
+            },
+            Self::Cancelled => "Sign-in cancelled".into(),
+            Self::TimedOut => "The sign-in took too long. Start it again.".into(),
+            Self::TooManyCodes => "Too many wrong codes. Start the sign-in again.".into(),
+            Self::TokenBlocked(s) => format!("Mozilla did not complete the final step of adding the account: {s}"),
+            Self::Message(s) => s.clone(),
+        }
+    }
+}
+
+fn wrong_code(e: &fxa::FxaError, totp: bool) -> bool {
+    let _ = totp; // 152 is the TOTP errno; the sentinel covers servers that answer `success: false`.
+    matches!(e, fxa::FxaError::TotpRejected) || [105, 152, 183].contains(&e.errno())
+}
+
+async fn run(s: Arc<SignInSession>, root: PathBuf, email: String, password: String) {
+    // Subscribe before the first request: a challenge can ask for a CAPTCHA while FxA is answering it.
+    let captcha_rx = fxa::subscribe_captcha();
+    let bridge = s.clone();
+    let captcha_task = tokio::spawn(async move { captcha_bridge(&bridge, captcha_rx).await });
+    let result = flow(&s, &root, &email, &password).await;
+    captcha_task.abort();
+    match result {
+        Ok(()) => set(&s, SignInStep::Done, "Account added", "", "", ""),
+        Err(FlowErr::Cancelled) => set(&s, SignInStep::Cancelled, "Sign-in cancelled", "", "", ""),
+        Err(e) => {
+            let code = e.code();
+            let text = e.text();
+            set(&s, SignInStep::Failed, "The account was not added.", &text, code, "");
+        }
+    }
+}
+
+/// Forwards Fastly's image CAPTCHA to the sign-in dialog and returns the characters the person types.
+async fn captcha_bridge(s: &Arc<SignInSession>, mut rx: tokio::sync::broadcast::Receiver<Arc<fxa::CaptchaQuestion>>) {
+    while let Ok(q) = rx.recv().await {
+        let answer = ask(
+            s,
+            SignInStep::NeedCaptcha,
+            "Firefox Accounts asks for a CAPTCHA. Type the characters shown.".to_string(),
+            "",
+            "",
+            &q.image,
+        )
+        .await;
+        match answer {
+            Ok(v) => q.reply(v),
+            Err(_) => {
+                q.reply(String::new());
+                break;
+            }
+        }
+    }
+}
+
+async fn flow(s: &Arc<SignInSession>, root: &Path, typed_email: &str, password: &str) -> Result<(), FlowErr> {
+    set(s, SignInStep::Working, "Signing in", "", "", "");
+    let mut email = typed_email.to_string();
+    let mut result = Some(fxa::login(&email, password, None, None).await);
+    email = match &result {
+        Some(r) => fxa::signed_in_email(&email, r),
+        None => email,
+    };
+
+    // errno 125: FxA considered the sign-in unusual and emailed an unblock code.
+    let mut unblock_attempts = 0usize;
+    let resp = loop {
+        let r = result.take().expect("sign-in result");
+        match r {
+            Ok(r) => break r,
+            Err(e) if e.errno() == fxa::ERRNO_REQUEST_BLOCKED && unblock_attempts < MAX_ATTEMPTS => {
+                if unblock_attempts == 0 {
+                    fxa::send_unblock_code(&email, None).await.map_err(FlowErr::Fxa)?;
+                }
+                let (error, code) = if unblock_attempts == 0 {
+                    ("", "")
+                } else {
+                    ("That unblock code was not accepted. Check it against the latest email from Mozilla and try again.", "unblock_code_rejected")
+                };
+                let value = ask(
+                    s,
+                    SignInStep::NeedUnblockCode,
+                    format!("Firefox Accounts blocked this sign-in as unusual and emailed an unblock code to {email}. Enter it."),
+                    error,
+                    code,
+                    "",
+                )
+                .await?;
+                let unblock = fxa::normalize_code(&value).to_uppercase();
+                unblock_attempts += 1;
+                // Keep the account's own spelling if FxA corrected the email's letter case.
+                if let fxa::FxaError::Api(a) = &e {
+                    if let Some(canon) = &a.email {
+                        if !canon.is_empty() {
+                            email = canon.clone();
+                        }
+                    }
+                }
+                result = Some(fxa::login(&email, password, Some(&unblock), None).await);
+                email = match &result {
+                    Some(r) => fxa::signed_in_email(&email, r),
+                    None => email,
+                };
+            }
+            Err(e) => return Err(FlowErr::Fxa(e)),
+        }
+    };
+    let email = resp.email.clone();
+    if let Ok(mut g) = s.state.try_lock() {
+        g.email = email.clone();
+        g.password_accepted = true;
+    }
+
+    // Confirmation: an emailed code, an authenticator code, or a confirmation link.
+    if !resp.verified {
+        match resp.verification_method.as_str() {
+            "email" => {
+                ask(
+                    s,
+                    SignInStep::NeedEmailLink,
+                    format!("Open the confirmation link sent to {email}, then continue."),
+                    "",
+                    "",
+                    "",
+                )
+                .await?;
+            }
+            "totp-2fa" => verify_code(s, SignInStep::NeedTotp, "Enter the code from your authenticator app.", &resp.session_token, true).await?,
+            _ => verify_code(s, SignInStep::NeedEmailCode, &format!("Enter the verification code sent to {email}."), &resp.session_token, false).await?,
+        }
+    }
+
+    // The final token exchange is the request most often blocked by Fastly; retry unverified answers briefly.
+    set(s, SignInStep::Working, "Getting the account token", "", "", "");
+    let mut token = fxa::oauth_token(&resp.session_token, None).await;
+    for _ in 0..9 {
+        let unverified = matches!(&token, Err(e) if e.errno() == fxa::ERRNO_UNVERIFIED_ACCOUNT || e.errno() == fxa::ERRNO_UNVERIFIED_SESSION);
+        if !unverified {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        token = fxa::oauth_token(&resp.session_token, None).await;
+    }
+    let tok = match token {
+        Ok(t) => t,
+        Err(e) if e.blocked() || e.status() == 406 => return Err(FlowErr::TokenBlocked(e.message())),
+        Err(e) => return Err(FlowErr::Fxa(e)),
+    };
+
+    // The session is not needed once OAuth tokens exist; left alive it shows up as "unknown" in connected services.
+    let _ = fxa::destroy_session(&resp.session_token, None).await;
+    let account = Account {
+        email: email.clone(),
         access_token: tok.access_token,
         refresh_token: tok.refresh_token,
         obtained: SystemTime::now(),
         expires_in: Duration::from_secs(tok.expires_in.max(0) as u64),
     };
-    save_account(store_root, &a, true);
+    save_account(root, &account, true);
     Ok(())
+}
+
+/// Up to five tries for a wrong emailed / authenticator code; temporary failures keep the same prompt open.
+async fn verify_code(s: &Arc<SignInSession>, step: SignInStep, message: &str, session_token: &str, totp: bool) -> Result<(), FlowErr> {
+    let mut error = "";
+    let mut code = "";
+    for _ in 0..MAX_ATTEMPTS {
+        let value = ask(s, step, message.to_string(), error, code, "").await?;
+        let value = fxa::normalize_code(&value);
+        if value.is_empty() {
+            error = "Enter the code from your email or authenticator app.";
+            code = "";
+            continue;
+        }
+        let result = if totp {
+            fxa::verify_totp(session_token, &value, None).await
+        } else {
+            fxa::verify_session_code(session_token, &value, None).await
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e) if wrong_code(&e, totp) => {
+                if totp {
+                    error = "Wrong code. Enter the code the authenticator app shows now.";
+                    code = "wrong_totp";
+                } else {
+                    error = "Wrong or expired code. Use the code from the latest email from Mozilla; an older code stops working when a new one is sent.";
+                    code = "wrong_code";
+                }
+            }
+            Err(e) if e.errno() == fxa::ERRNO_INVALID_PARAMETER => {
+                error = "Enter only the digits of the verification code and try again.";
+                code = "";
+            }
+            Err(e) if (500..600).contains(&e.status()) => {
+                error = "Mozilla could not verify the code right now. Try again.";
+                code = "";
+            }
+            Err(e) => return Err(FlowErr::Fxa(e)),
+        }
+    }
+    Err(FlowErr::TooManyCodes)
 }
 
 // ------------------------------------------------------------------------------------------- proxy pool

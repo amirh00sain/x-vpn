@@ -224,7 +224,7 @@ async fn scan_one(store: &Store, kind: Kind, limit: Duration, say: Say<'_>) -> R
 
 /// The Scan tab button. Needs the matching identity (registered here if it isn't yet) and a normal network.
 pub async fn scan(which: Which, say: Say<'_>) -> Result<(ScanBest, String), String> {
-    cancel_prepare().await;
+    cancel_prepare();
     let store = Store::open();
     bins(&store).await?;
     let ready = |s: &Store| if which == Which::Masque { has_masque(s) } else { has_wg(s) };

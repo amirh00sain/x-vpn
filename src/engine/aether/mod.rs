@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -680,7 +680,7 @@ impl Instance {
     /// Type "Aether": plain WireGuard / MASQUE first, straight away; when none of them carries traffic the
     /// tuning stages take over (h2 / h3 with fragmenting, SNI, ECH, WARP in WARP, WARP through Psiphon).
     pub async fn start(store: &Store, scanner: bool, say: Say<'_>) -> Result<Instance, String> {
-        cancel_prepare().await;
+        cancel_prepare();
         bins(store).await?;
         if !has_masque(store) || !has_wg(store) {
             say("Registering Aether…".into());
@@ -713,7 +713,7 @@ impl Instance {
     /// Settings go to Psiphon's CDN scan; if the automatic attempt fails and entries exist, a second attempt
     /// uses fronted meek only.
     pub async fn start_psiphon(store: &Store, say: Say<'_>) -> Result<Instance, String> {
-        cancel_prepare().await;
+        cancel_prepare();
         let bins = bins(store).await?;
         let front = Front::load(store);
         let modes: &[&str] = if front.is_empty() { &["auto"] } else { &["auto", "cdn"] };
@@ -736,21 +736,50 @@ impl Instance {
                 }
             }
         }
-        Err(format!("Psiphon didn't connect ({last}). Full output: aether/last-run.log in the app's config folder"))
+        let low = last.to_ascii_lowercase();
+        let hint = if low.contains("datastore") || low.contains("opendb") || (low.contains("timeout") && low.contains("psiphon")) {
+            " Psiphon's local database could not be opened; the app now gives every attempt a fresh data folder, so retry once more."
+        } else {
+            ""
+        };
+        Err(format!("Psiphon didn't connect ({last}).{hint} Full output: aether/last-run.log in the app's config folder"))
     }
+}
+
+/// Psiphon keeps its datastore in `AETHER_PSIPHON_DIR`. A lock left behind by a killed/crashed run (or two
+/// processes sharing one folder) makes `psiphon.TryDatastoreOpenDB` time out, and `psiphon-tunnel-core` exits
+/// immediately with "psiphon stopped before it was ready". Every launch therefore gets a fresh directory, and
+/// directories from previous launches are removed. Attempts inside this process use distinct sub-folders, so a
+/// background bootstrap and a foreground connect can never contend for the same database.
+fn fresh_psiphon_dir(store: &Store) -> Result<PathBuf, String> {
+    let root = dir(store).join("psiphon");
+    std::fs::create_dir_all(&root).map_err(|x| format!("Can't create Psiphon's data folder {} ({x})", root.display()))?;
+    let prefix = format!("run-{}-", std::process::id());
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for entry in rd.flatten() {
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                && entry.file_name().to_string_lossy().starts_with("run-")
+                && !entry.file_name().to_string_lossy().starts_with(&prefix)
+            {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    let p = root.join(format!("{prefix}{}", SEQ.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&p).map_err(|x| format!("Can't create Psiphon's data folder {} ({x})", p.display()))?;
+    Ok(p)
 }
 
 fn psiphon_env(store: &Store, bins: &bin::Bins, front: &Front, mode: &str, port: u16, via: Option<u16>) -> Result<Env, String> {
     let psi = bins.psiphon.as_ref().ok_or_else(|| "Psiphon isn't in this build (psiphon-tunnel-core is missing)".to_string())?;
-    // psiphon-tunnel-core exits at once ("stopped before it was ready") when its data directory can't be opened.
-    let pdir = dir(store).join("psiphon");
-    std::fs::create_dir_all(&pdir).map_err(|x| format!("Can't create Psiphon's data folder {} ({x})", pdir.display()))?;
+    let pdir = fresh_psiphon_dir(store)?;
     let mut v = vec![
         e("AETHER_CONFIG", base_config(store)),
         e("AETHER_PSIPHON", "only"),
         e("AETHER_SOCKS", format!("127.0.0.1:{port}")),
         e("AETHER_PSIPHON_BIN", psi.to_string_lossy().into_owned()),
-        e("AETHER_PSIPHON_DIR", dir(store).join("psiphon").to_string_lossy().into_owned()),
+        e("AETHER_PSIPHON_DIR", pdir.to_string_lossy().into_owned()),
         e("AETHER_PSIPHON_MODE", mode),
         e("AETHER_LOG_LEVEL", "info"),
     ];
@@ -812,10 +841,7 @@ pub(super) async fn register(store: &Store, via: Option<u16>, say: Say<'_>) -> R
 }
 
 static BUSY: AtomicBool = AtomicBool::new(false);
-// Keep the JoinHandle, not just its AbortHandle: connect/scan must wait until the
-// background bootstrap future has been dropped (and its Psiphon child has received
-// kill_on_drop) before opening the same BoltDB from another process.
-static PREP: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
+static PREP: Mutex<Option<tokio::task::AbortHandle>> = Mutex::new(None);
 
 struct BusyGuard;
 impl BusyGuard {
@@ -834,24 +860,18 @@ pub fn busy() -> bool {
     BUSY.load(Ordering::Relaxed)
 }
 
-pub fn set_prep(h: tokio::task::JoinHandle<()>) {
+pub fn set_prep(h: tokio::task::AbortHandle) {
     if let Ok(mut g) = PREP.lock() {
         *g = Some(h);
     }
 }
 
-/// Stops background registration and waits for cancellation to finish before another
-/// Psiphon process can open the same BoltDB. BoltDB uses an exclusive file lock; starting
-/// a foreground Psiphon child immediately after aborting the bootstrap can otherwise
-/// race the old child while its process is still exiting, producing OpenDB timeouts.
-pub async fn cancel_prepare() {
-    let pending = PREP.lock().ok().and_then(|mut g| g.take());
-    if let Some(h) = pending {
-        h.abort();
-        let _ = h.await;
-        // Child::kill_on_drop sends SIGKILL on cancellation; give the OS a moment to
-        // release the datastore lock before launching the next tunnel-core process.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+/// Stops a background registration (a connect needs the data directories and the CPU).
+pub fn cancel_prepare() {
+    if let Ok(mut g) = PREP.lock() {
+        if let Some(h) = g.take() {
+            h.abort();
+        }
     }
     BUSY.store(false, Ordering::Relaxed);
 }
