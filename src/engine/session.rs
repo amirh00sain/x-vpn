@@ -85,7 +85,7 @@ pub async fn scan(paths: &Paths, store: &Store, bundle_dir: Option<&Path>, say: 
     let handshake = async {
         match paths.lyrebird.as_ref() {
             Some(l) if !obfs.is_empty() => {
-                ptprobe::scan(l, &store.root().join("ptprobe"), obfs, Duration::from_secs(75), Duration::from_secs(4), say).await
+                ptprobe::scan(l, &store.root().join("ptprobe"), obfs, Duration::from_secs(55), Duration::from_secs(4), say).await
             }
             _ => Vec::new(),
         }

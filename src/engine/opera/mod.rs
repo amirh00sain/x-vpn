@@ -237,7 +237,7 @@ async fn renew_loop(mut s: se::Session, pool: Arc<proxy::Pool>, mut stop: watch:
 pub async fn verify(port: u16) -> Result<Duration, String> {
     let mut last = String::from("no answer");
     for host in ["cp.cloudflare.com", "connectivitycheck.gstatic.com"] {
-        match timeout(Duration::from_secs(20), verify_one(port, host)).await {
+        match timeout(Duration::from_secs(12), verify_one(port, host)).await {
             Ok(Ok(d)) => return Ok(d),
             Ok(Err(e)) => last = e,
             Err(_) => last = "timed out".into(),

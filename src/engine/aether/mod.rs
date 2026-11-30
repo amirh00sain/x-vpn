@@ -14,7 +14,7 @@
 mod bin;
 pub(super) mod scan;
 
-use super::{store::Store, Say};
+use super::{store::Store, AetherProto, Say};
 use std::{
     collections::VecDeque,
     net::{IpAddr, SocketAddr},
@@ -39,6 +39,11 @@ Connect once with another type (Tor, Opera or VeePN): Aether registers itself ri
 
 /// WARP API addresses Aether talks to when it (re-)registers an identity; kept out of a TUN tunnel.
 const API_IPS: [&str; 4] = ["162.159.137.105", "162.159.138.105", "104.24.4.6", "104.18.0.6"];
+
+/// Aether's own Psiphon bootstrap deadline. Shorter than Aether's 180 s default so a shape that cannot come up
+/// gives way to the other shapes quickly; the app's wait below leaves room for that deadline plus clean-up.
+const PSIPHON_READY_SECS: u64 = 60;
+const PSIPHON_WAIT_SECS: u64 = 80;
 
 // ---------------------------------------------------------------- files / registration state
 
@@ -346,19 +351,20 @@ async fn wait_ready(p: &mut Proc, limit: Duration, say: Option<Say<'_>>, what: &
             }
         }
         if TcpStream::connect(("127.0.0.1", p.port)).await.is_ok() {
-            if let Ok(Ok(d)) = timeout(Duration::from_secs(6), probe_once(p.port, hosts[i % 2])).await {
-                // the ping shown is the best of three requests (the first one pays for name lookup and connection setup)
-                let mut best = d;
+            if let Ok(Ok(d)) = timeout(Duration::from_secs(4), probe_once(p.port, hosts[i % 2])).await {
+                // Median of three warm requests: a realistic ping, not the luckiest single sample.
+                let mut samples = vec![d];
                 for _ in 0..2 {
-                    if let Some(x) = timeout(Duration::from_secs(4), probe_once(p.port, hosts[i % 2])).await.ok().and_then(Result::ok) {
-                        best = best.min(x);
+                    if let Ok(Ok(x)) = timeout(Duration::from_secs(4), probe_once(p.port, hosts[i % 2])).await {
+                        samples.push(x);
                     }
                 }
-                return Ok(best);
+                samples.sort();
+                return Ok(samples[samples.len() / 2]);
             }
             i += 1;
         }
-        sleep(Duration::from_millis(400)).await;
+        sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -515,7 +521,7 @@ impl Variant {
 }
 
 fn par() -> usize {
-    if cfg!(target_os = "android") { 3 } else { 4 }
+    if cfg!(target_os = "android") { 4 } else { 6 }
 }
 
 /// The plan: stages that run one after another, plus how many of the first ones are *direct* (plain WireGuard /
@@ -523,18 +529,29 @@ fn par() -> usize {
 /// none does, the tuning stages follow: h2 with fragmenting / other SNI / ECH (every resolver of `ECH_LIST`),
 /// h3 with ECH, obfuscated WireGuard, WARP in WARP, and WARP through Psiphon. Saved Scan-tab endpoints are pinned
 /// when the scanner is on (and the same setups are tried again unpinned before anything gets tuned).
-fn plan(store: &Store, scanner: bool, masque: bool, wg: bool) -> (Vec<Vec<Variant>>, usize) {
+fn plan(store: &Store, scanner: bool, masque: bool, wg: bool, pref: AetherProto) -> (Vec<Vec<Variant>>, usize) {
     let saved = if scanner { scan::load(store) } else { scan::Saved::default() };
     let first = |l: &[scan::Found]| l.first().map(|f| f.addr.clone());
     let direct = |pinned: bool| -> Vec<Variant> {
         let pick = |l: &[scan::Found]| if pinned { first(l) } else { None };
         let mut v: Vec<Variant> = Vec::new();
-        if wg {
-            v.push(Variant::new("WireGuard", Proto::Wg, false, pick(&saved.wg)));
-        }
-        if masque {
-            v.push(Variant::new("MASQUE h3", Proto::Masque, false, pick(&saved.h3)));
-            v.push(Variant::new("MASQUE h2", Proto::Masque, true, pick(&saved.h2)));
+        // The transport chosen by the last Connect tap goes first and alone in the direct stage, so the button
+        // is a real WireGuard ↔ MASQUE switch. Everything after it is still the existing automatic tuning.
+        match pref {
+            AetherProto::Wg if wg => v.push(Variant::new("WireGuard", Proto::Wg, false, pick(&saved.wg))),
+            AetherProto::Masque if masque => {
+                v.push(Variant::new("MASQUE h3", Proto::Masque, false, pick(&saved.h3)));
+                v.push(Variant::new("MASQUE h2", Proto::Masque, true, pick(&saved.h2)));
+            }
+            _ => {
+                if wg {
+                    v.push(Variant::new("WireGuard", Proto::Wg, false, pick(&saved.wg)));
+                }
+                if masque {
+                    v.push(Variant::new("MASQUE h3", Proto::Masque, false, pick(&saved.h3)));
+                    v.push(Variant::new("MASQUE h2", Proto::Masque, true, pick(&saved.h2)));
+                }
+            }
         }
         v
     };
@@ -661,7 +678,7 @@ async fn race(vs: Vec<Variant>) -> Option<Instance> {
     for (v, port) in vs.into_iter().zip(ports) {
         set.spawn(async move {
             let store = Store::open();
-            let secs = if v.peer.is_some() { 30 } else { 60 };
+            let secs = if v.peer.is_some() { 22 } else { 42 };
             run(&store, &v, port, secs, None).await
         });
     }
@@ -679,7 +696,7 @@ async fn race(vs: Vec<Variant>) -> Option<Instance> {
 impl Instance {
     /// Type "Aether": plain WireGuard / MASQUE first, straight away; when none of them carries traffic the
     /// tuning stages take over (h2 / h3 with fragmenting, SNI, ECH, WARP in WARP, WARP through Psiphon).
-    pub async fn start(store: &Store, scanner: bool, say: Say<'_>) -> Result<Instance, String> {
+    pub async fn start(store: &Store, scanner: bool, pref: AetherProto, say: Say<'_>) -> Result<Instance, String> {
         cancel_prepare();
         bins(store).await?;
         if !has_masque(store) || !has_wg(store) {
@@ -691,7 +708,7 @@ impl Instance {
             return Err(NOT_REGISTERED.into());
         }
         let used = if scanner && !scan::load(store).is_empty() { "saved endpoints" } else { "its own scan" };
-        let (stages, n_direct) = plan(store, scanner, m, w);
+        let (stages, n_direct) = plan(store, scanner, m, w, pref);
         for (si, stage) in stages.into_iter().enumerate() {
             for chunk in stage.chunks(par()) {
                 let names: Vec<&str> = chunk.iter().map(|v| v.name.as_str()).collect();
@@ -716,29 +733,50 @@ impl Instance {
         cancel_prepare();
         let bins = bins(store).await?;
         let front = Front::load(store);
-        let modes: &[&str] = if front.is_empty() { &["auto"] } else { &["auto", "cdn"] };
-        let mut last = String::new();
-        for (i, mode) in modes.iter().enumerate() {
-            let what = if *mode == "cdn" { "Psiphon (domain fronting)" } else { "Psiphon" };
-            say(format!("Starting {what}…"));
-            let port = free_port()?;
+        // CDN fronting is the shape that survives the harshest filters, so it is tried first — and all shapes
+        // are raced side by side instead of one after the other, with a fresh data folder for each one.
+        let modes: Vec<(&str, &'static str)> = if front.is_empty() {
+            vec![("cdn", "Psiphon (CDN fronting)"), ("auto", "Psiphon"), ("direct", "Psiphon (direct)")]
+        } else {
+            vec![("cdn", "Psiphon (your CDN fronting)"), ("auto", "Psiphon")]
+        };
+        say(format!("Starting Psiphon: {} in parallel…", modes.iter().map(|(_, w)| *w).collect::<Vec<_>>().join(" · ")));
+        let ports = free_ports(modes.len());
+        let mut set = tokio::task::JoinSet::new();
+        for ((mode, what), port) in modes.into_iter().zip(ports) {
             let env = psiphon_env(store, &bins, &front, mode, port, None)?;
             let mut p = Proc::spawn(store, &bins.aether, &env, port)?;
-            let secs = if i + 1 < modes.len() { 150 } else { 190 };
-            match wait_ready(&mut p, Duration::from_secs(secs), Some(say), what).await {
+            set.spawn(async move {
+                let result = wait_ready(&mut p, Duration::from_secs(PSIPHON_WAIT_SECS), None, what).await;
+                (what.to_string(), port, p, result)
+            });
+        }
+        let mut errors: Vec<String> = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            let (what, port, p, result) = match joined {
+                Ok(v) => v,
+                Err(e) => {
+                    errors.push(format!("Psiphon task failed: {e}"));
+                    continue;
+                }
+            };
+            match result {
                 Ok(d) => {
                     mark_psiphon(store);
-                    return Ok(Instance { socks_port: port, proc: p, name: what.to_string(), ping_ms: d.as_millis() as u64, pinned: None, chain: Vec::new() });
+                    set.abort_all();
+                    return Ok(Instance { socks_port: port, proc: p, name: what, ping_ms: d.as_millis() as u64, pinned: None, chain: Vec::new() });
                 }
-                Err(x) => {
+                Err(e) => {
                     p.dump(store);
-                    last = x;
+                    errors.push(format!("{what}: {e}"));
+                    say(format!("{what} didn't answer; the others are still trying…"));
                 }
             }
         }
+        let last = errors.join(" · ");
         let low = last.to_ascii_lowercase();
         let hint = if low.contains("datastore") || low.contains("opendb") || (low.contains("timeout") && low.contains("psiphon")) {
-            " Psiphon's local database could not be opened; the app now gives every attempt a fresh data folder, so retry once more."
+            " Psiphon's local database could not be opened; every attempt gets a fresh data folder, so retry once more."
         } else {
             ""
         };
@@ -781,6 +819,7 @@ fn psiphon_env(store: &Store, bins: &bin::Bins, front: &Front, mode: &str, port:
         e("AETHER_PSIPHON_BIN", psi.to_string_lossy().into_owned()),
         e("AETHER_PSIPHON_DIR", pdir.to_string_lossy().into_owned()),
         e("AETHER_PSIPHON_MODE", mode),
+        e("AETHER_PSIPHON_READY_SECS", PSIPHON_READY_SECS.to_string()),
         e("AETHER_LOG_LEVEL", "info"),
     ];
     if !front.ips.is_empty() {
@@ -827,7 +866,7 @@ pub(super) async fn register(store: &Store, via: Option<u16>, say: Say<'_>) -> R
                 Ok(c) => c,
                 Err(x) => return Err(format!("Can't start aether ({x})")),
             };
-            let _ = timeout(Duration::from_secs(45), child.wait()).await;
+            let _ = timeout(Duration::from_secs(30), child.wait()).await;
             let _ = child.kill().await;
             if have(store) {
                 break;
@@ -890,7 +929,7 @@ pub async fn prepare(via: Option<u16>) {
         let Ok(port) = free_port() else { return };
         let Ok(env) = psiphon_env(&store, &bins, &Front::load(&store), "auto", port, via) else { return };
         if let Ok(mut p) = Proc::spawn(&store, &bins.aether, &env, port) {
-            if wait_ready(&mut p, Duration::from_secs(200), None, "").await.is_ok() {
+            if wait_ready(&mut p, Duration::from_secs(PSIPHON_WAIT_SECS), None, "").await.is_ok() {
                 mark_psiphon(&store);
             }
             p.stop().await;

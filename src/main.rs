@@ -6,7 +6,7 @@ mod engine;
 mod ipc;
 mod platform;
 
-use engine::{AScan, AutoRow, AutoState, Kind, Prefs, Reg, Release, ScanBest, Status};
+use engine::{AScan, AetherProto, AutoRow, AutoState, Kind, Prefs, Reg, Release, ScanBest, Status};
 
 // The stylesheet is compiled into the executable. `asset!()` would put it in an `assets/` folder next to the
 // exe, and the portable exe / AppImage copy only the binary, which left the app completely unstyled.
@@ -236,7 +236,7 @@ static CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Connect / disconnect. While connecting, a tap cancels the attempt.
 fn toggle(ctx: Ctx) {
-    let Ctx { mut status, mut msg, mut progress, prefs, scan, scan_wg, scan_mq, .. } = ctx;
+    let Ctx { mut status, mut msg, mut progress, mut prefs, scan, scan_wg, scan_mq, .. } = ctx;
     let busy = |s: &ScanUi| matches!(s, ScanUi::Busy(_));
     if status() == Status::Off && (busy(&scan.peek()) || busy(&scan_wg.peek()) || busy(&scan_mq.peek())) {
         msg.set(Msg::Err("A scan is running. Wait for it, or tap Cancel in the Scan tab.".into()));
@@ -262,7 +262,14 @@ fn toggle(ctx: Ctx) {
         Status::Off => {
             status.set(Status::Connecting);
             msg.set(Msg::None);
-            let p = prefs();
+            let mut p = prefs();
+            // With Aether selected the orb itself is the WireGuard ↔ MASQUE switch: every connect flips the
+            // transport, saves it, and connects immediately with the existing automatic values.
+            if p.kind == Kind::Aether {
+                p.aether_proto = p.aether_proto.other();
+                prefs.set(p);
+                save(p);
+            }
             let gen = CANCEL_GEN.load(Ordering::SeqCst);
             spawn(async move {
                 let say = move |s: String| {
@@ -772,6 +779,12 @@ fn HomeTab() -> Element {
     let (up_bps, down_bps) = (ctx.speed)();
     let (dl, ul) = (rate(down_bps), rate(up_bps));
     let auto_rows = (ctx.auto)();
+    let aether_next = if ctx.prefs.peek().kind == Kind::Aether {
+        let a = ctx.prefs.peek().aether_proto;
+        Some((a.name(), a.other().name()))
+    } else {
+        None
+    };
 
     let orb = match status {
         Status::Off => "orb",
@@ -807,6 +820,11 @@ fn HomeTab() -> Element {
                     _ => rsx! { small { "{sub}" } },
                 }
                 if status == Status::Connecting { small { class: "hint", "Tap the button to cancel" } }
+                if let Some((now, next)) = aether_next {
+                    if status != Status::On {
+                        small { class: "hint", "Transport: {now} · tap switches to {next}" }
+                    }
+                }
                 if !upd_note.is_empty() { small { class: "hint upn", "{upd_note}" } }
             }
             // Auto type: every method that is up (or still being tested), with ping and speed. Tap one to use it.
@@ -894,7 +912,7 @@ fn ScanTab() -> Element {
         ScanUi::Done(_) => "orb on",
         _ => "orb",
     };
-    let saved = best.as_ref().map(|b| format!("{} · {} · {} ms", b.transport, b.addr, b.ms)).unwrap_or_default();
+    let saved = best.as_ref().map(|b| format!("{} · {} · {}", b.transport, b.addr, if b.ms > 0 { format!("{} ms", b.ms) } else { "—".into() })).unwrap_or_default();
     let (title, sub, hint, is_err): (&str, String, String, bool) = match &scan {
         ScanUi::Idle => (
             name,
@@ -986,6 +1004,10 @@ fn SettingsTab() -> Element {
                 }
                 if p.kind == Kind::Psiphon { PsiphonBox {} }
                 if p.kind == Kind::Firefox { FirefoxBox {} }
+                if p.kind == Kind::Aether {
+                    Row { title: "Aether transport", sub: "Connect switches WireGuard ↔ MASQUE; automatic tuning stays on", on: p.aether_proto == AetherProto::Masque,
+                        onclick: move |_| { let mut n = prefs(); n.aether_proto = n.aether_proto.other(); prefs.set(n); save(n); } }
+                }
                 div { class: "grp rise", style: "--d:2",
                     Row { title: "Bypass .ir sites", sub: "Iranian websites connect directly (system proxy mode only)", on: p.bypass_ir,
                         onclick: move |_| { let mut n = prefs(); n.bypass_ir = !n.bypass_ir; prefs.set(n); save(n); } }
@@ -1177,6 +1199,12 @@ fn FirefoxBox() -> Element {
                                             }
                                         }, "Sign in" }
                                     }
+                                    button { class: "add", onclick: move |_| {
+                                        match engine::firefox_signin_browser() {
+                                            Ok(_) => err.set(String::new()),
+                                            Err(e) => err.set(e),
+                                        }
+                                    }, "Sign in with browser (codes and CAPTCHA on the page)" }
                                     a { href: "https://accounts.firefox.com/signup",
                                         onclick: move |e| { e.prevent_default(); platform::open_url("https://accounts.firefox.com/signup"); },
                                         small { "Don't have a Firefox Account? Create one" }
@@ -1247,6 +1275,12 @@ fn FirefoxBox() -> Element {
                                     small { class: "nwarn", style: "color:var(--red)", "{v.error}" }
                                     div { class: "addrow",
                                         button { class: "add", onclick: move |_| { engine::firefox_signin_clear(); view.set(None); }, "Try again" }
+                                        button { class: "add", onclick: move |_| {
+                                            match engine::firefox_signin_browser() {
+                                                Ok(_) => err.set(String::new()),
+                                                Err(e) => err.set(e),
+                                            }
+                                        }, "Sign in with browser" }
                                     }
                                 },
                                 engine::SignInStep::Cancelled => rsx! {

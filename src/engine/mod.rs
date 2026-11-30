@@ -66,7 +66,8 @@ pub async fn public_ip() -> Result<String, String> {
 #[cfg(feature = "demo")]
 pub async fn public_ip() -> Result<String, String> {
     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-    Ok("203.0.113.42".into())
+    // No made-up IP: demo mode routes nothing, so there is nothing real to report.
+    Err("Demo mode has no network".into())
 }
 
 #[cfg(not(feature = "demo"))]
@@ -212,6 +213,42 @@ impl Kind {
     }
 }
 
+/// The Aether transport the Connect button uses. Tapping Connect with type Aether flips it (WireGuard ↔ MASQUE)
+/// and connects right away with the existing automatic settings (saved scan endpoints, registration, tuning).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum AetherProto {
+    #[default]
+    Wg,
+    Masque,
+}
+
+impl AetherProto {
+    pub fn name(self) -> &'static str {
+        match self {
+            AetherProto::Wg => "WireGuard",
+            AetherProto::Masque => "MASQUE",
+        }
+    }
+
+    pub fn other(self) -> AetherProto {
+        match self {
+            AetherProto::Wg => AetherProto::Masque,
+            AetherProto::Masque => AetherProto::Wg,
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            AetherProto::Wg => 0,
+            AetherProto::Masque => 1,
+        }
+    }
+
+    fn from_code(s: &str) -> AetherProto {
+        if s == "1" { AetherProto::Masque } else { AetherProto::Wg }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Prefs {
     pub tun: bool,
@@ -224,6 +261,8 @@ pub struct Prefs {
     pub share_lan: bool,
     /// Scan tab on: Tor connects through the bridge the last scan saved instead of searching by itself.
     pub scanner: bool,
+    /// Aether transport chosen by the last Connect tap; the next tap switches to the other one.
+    pub aether_proto: AetherProto,
 }
 
 impl Default for Prefs {
@@ -236,6 +275,7 @@ impl Default for Prefs {
             kill_switch: !cfg!(target_os = "android"),
             share_lan: false,
             scanner: false,
+            aether_proto: AetherProto::default(),
         }
     }
 }
@@ -243,21 +283,22 @@ impl Default for Prefs {
 impl Prefs {
     pub fn encode(&self) -> String {
         format!(
-            "{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{}",
             self.tun as u8,
             self.bypass_ir as u8,
             self.auto_connect as u8,
             self.kind.code(),
             self.kill_switch as u8,
             self.share_lan as u8,
-            self.scanner as u8
+            self.scanner as u8,
+            self.aether_proto.code()
         )
     }
 
-    /// Accepts the old 3-field format too (saved by earlier versions).
+    /// Accepts the old 3/5/6/7-field formats too (saved by earlier versions).
     pub fn decode(s: &str) -> Option<Self> {
         let v: Vec<&str> = s.trim().split(',').collect();
-        if !matches!(v.len(), 3 | 5 | 6 | 7) {
+        if !matches!(v.len(), 3 | 5 | 6 | 7 | 8) {
             return None;
         }
         let b = |x: &str| x == "1";
@@ -269,8 +310,11 @@ impl Prefs {
         if v.len() >= 6 {
             p.share_lan = b(v[5]);
         }
-        if v.len() == 7 {
+        if v.len() >= 7 {
             p.scanner = b(v[6]);
+        }
+        if v.len() >= 8 {
+            p.aether_proto = AetherProto::from_code(v[7]);
         }
         // Android is always VpnService; on desktop the TUN mode is gone, so an old saved "on" is ignored.
         p.tun = cfg!(target_os = "android");
@@ -811,6 +855,12 @@ pub fn firefox_signin_start(email: String, password: String) -> Result<SignInVie
     firefox::start_login(store::Store::open().root(), &email, &password)
 }
 
+/// Arman's browser sign-in: the codes and CAPTCHAs are handled on accounts.firefox.com itself. Use this when
+/// Mozilla's bot check blocks the direct sign-in from this network.
+pub fn firefox_signin_browser() -> Result<SignInView, String> {
+    firefox::start_browser_login(store::Store::open().root())
+}
+
 /// The current sign-in step (including the CAPTCHA image when FxA asks for one).
 pub fn firefox_signin_state() -> Option<SignInView> {
     firefox::signin_state()
@@ -869,7 +919,7 @@ async fn scan_aether_impl(which: AScan, say: Say<'_>) -> Result<(ScanBest, Strin
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
     let (t, a) = if which == AScan::Wg { ("WireGuard", "162.159.192.1:2408") } else { ("MASQUE h3", "162.159.198.1:443") };
-    Ok((ScanBest { transport: t.into(), addr: a.into(), ms: 48 }, "demo".into()))
+    Ok((ScanBest { transport: t.into(), addr: a.into(), ms: 0 }, "demo — no real scan".into()))
 }
 
 /// WireGuard / MASQUE scan: finds the fastest gateways, saves the best three of each kind. `scan_cancel()` stops it.
@@ -1004,8 +1054,9 @@ async fn launch_engine(kind: Kind, prefs: Prefs, store: &store::Store, say: Say<
             Ok(Launched { kind, active: Active::Firefox(inst), port, note, check: Check::Generic, bridge: None })
         }
         Kind::Aether => {
-            // already verified: the engine only counts as up once an HTTP request went through it
-            let inst = aether::Instance::start(store, prefs.scanner, say).await?;
+            // already verified: the engine only counts as up once an HTTP request went through it.
+            // The Connect button picked the transport; Aether's own automatic tuning stays in place.
+            let inst = aether::Instance::start(store, prefs.scanner, prefs.aether_proto, say).await?;
             let (port, note) = (inst.socks_port, inst.label());
             Ok(Launched { kind, active: Active::Aether(inst), port, note, check: Check::Generic, bridge: None })
         }
@@ -1027,7 +1078,7 @@ mod imp {
 
     pub async fn connect(p: Prefs, say: Say<'_>) -> Result<String, String> {
         let steps: [&str; 3] = if p.kind == Kind::Aether {
-            ["Registering Aether…", "Testing WireGuard · MASQUE h3 · MASQUE h2…", "MASQUE h2 + ECH · 61 ms"]
+            ["Registering Aether…", "Testing the chosen transport…", "Connected through the fastest working setup"]
         } else if p.kind == Kind::Psiphon {
             ["Starting Psiphon…", "Psiphon · 12 s", "Psiphon · 84 ms"]
         } else if p.kind == Kind::Auto {

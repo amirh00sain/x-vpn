@@ -9,7 +9,7 @@ use tokio::{
 };
 
 pub async fn check(port: u16) -> Result<(Duration, bool), String> {
-    timeout(Duration::from_secs(30), inner(port))
+    timeout(Duration::from_secs(20), inner(port))
         .await
         .map_err(|_| "timed out".to_string())?
 }
@@ -81,7 +81,7 @@ pub fn verdict(body: &[u8]) -> bool {
 /// Opens a stream through Tor's SOCKS port and returns as soon as Tor says "connected" (no HTTP request).
 /// That is the time a fresh circuit needs to carry a first connection.
 pub async fn open(port: u16) -> Result<Duration, String> {
-    match timeout(Duration::from_secs(15), open_inner(port)).await {
+    match timeout(Duration::from_secs(10), open_inner(port)).await {
         Ok(r) => r,
         Err(_) => Err("timed out".to_string()),
     }

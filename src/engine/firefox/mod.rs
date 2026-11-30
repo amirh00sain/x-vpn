@@ -220,21 +220,16 @@ fn set(s: &Arc<SignInSession>, step: SignInStep, message: &str, error: &str, err
     }
 }
 
-/// Starts a sign-in in the background and returns its first view (`working`). Like Arman's direct sign-in it
-/// handles everything FxA asks for; a blocked sign-in can still be finished with a CAPTCHA in the dialog.
-pub fn start_login(store_root: &Path, email: &str, password: &str) -> Result<SignInView, String> {
-    let email = fxa::normalize_email(email);
-    if email.is_empty() || password.is_empty() {
-        return Err("Enter an email and password".into());
-    }
+/// Creates a sign-in session and publishes it to the UI.
+fn new_session(email: &str, message: &str) -> Arc<SignInSession> {
     cancel_signin();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let (cancel_tx, _) = watch::channel(false);
     let s = Arc::new(SignInSession {
         state: tokio::sync::Mutex::new(SignInView {
             step: SignInStep::Working,
-            email: email.clone(),
-            message: "Signing in".into(),
+            email: email.to_string(),
+            message: message.to_string(),
             error: String::new(),
             error_code: String::new(),
             captcha: String::new(),
@@ -248,10 +243,32 @@ pub fn start_login(store_root: &Path, email: &str, password: &str) -> Result<Sig
     if let Ok(mut g) = SIGNIN.lock() {
         *g = Some(s.clone());
     }
+    s
+}
+
+/// Starts a sign-in in the background and returns its first view (`working`). Like Arman's direct sign-in it
+/// handles everything FxA asks for; a blocked sign-in can still be finished with a CAPTCHA in the dialog.
+pub fn start_login(store_root: &Path, email: &str, password: &str) -> Result<SignInView, String> {
+    let email = fxa::normalize_email(email);
+    if email.is_empty() || password.is_empty() {
+        return Err("Enter an email and password".into());
+    }
+    let s = new_session(&email, "Signing in");
     let root = store_root.to_path_buf();
     let pw = password.to_string();
     let task = s.clone();
     super::rt().spawn(async move { run(task, root, email, pw).await });
+    Ok(snapshot(&s))
+}
+
+/// Arman's browser sign-in: accounts.firefox.com is shown in a WebKit window as Firefox desktop's sync
+/// sign-in, so any code or CAPTCHA is handled on the page itself. Only the session token is captured here;
+/// the Rust side waits for FxA to confirm the session and then exchanges it for OAuth tokens.
+pub fn start_browser_login(store_root: &Path) -> Result<SignInView, String> {
+    let s = new_session("", "Opening Mozilla's secure sign-in window…");
+    let root = store_root.to_path_buf();
+    let task = s.clone();
+    super::rt().spawn(async move { run_browser(task, root).await });
     Ok(snapshot(&s))
 }
 
@@ -351,7 +368,7 @@ impl FlowErr {
                 fxa::ERRNO_NO_PASSWORD => "This account has no password: it was made with Google or Apple sign-in. Set one on accounts.firefox.com, then sign in with it.".into(),
                 fxa::ERRNO_UNBLOCK_REJECTED | fxa::ERRNO_REQUEST_BLOCKED => "The unblock code was not accepted.".into(),
                 _ if e.status() == 429 => "Too many attempts. Wait a while and try again.".into(),
-                _ if e.blocked() => "Mozilla's security check refused this sign-in from here. Try again, or sign in from a browser on accounts.firefox.com.".into(),
+                _ if e.blocked() => "Mozilla's security check refused this sign-in from here. Use 'Sign in with browser' below: codes and the CAPTCHA are handled on the page itself.".into(),
                 _ => e.message(),
             },
             Self::Cancelled => "Sign-in cancelled".into(),
@@ -384,6 +401,127 @@ async fn run(s: Arc<SignInSession>, root: PathBuf, email: String, password: Stri
             set(&s, SignInStep::Failed, "The account was not added.", &text, code, "");
         }
     }
+}
+
+/// The WebKit host used by the browser sign-in. Embedded so an AppImage / portable exe stays one file.
+const BROWSER_SIGNIN_PY: &str = include_str!("browser_signin.py");
+
+/// Arman's browser sign-in: the page handles codes and CAPTCHAs; we only need its session token, then wait for
+/// confirmation and mint the offline OAuth credentials. The window is closed as soon as the tokens exist.
+async fn run_browser(s: Arc<SignInSession>, root: PathBuf) {
+    let result = browser_flow(&s, &root).await;
+    match result {
+        Ok(email) => {
+            if let Ok(mut g) = s.state.try_lock() {
+                g.email = email;
+            }
+            set(&s, SignInStep::Done, "Account added", "", "", "");
+        }
+        Err(FlowErr::Cancelled) => set(&s, SignInStep::Cancelled, "Sign-in cancelled", "", "", ""),
+        Err(e) => {
+            let code = e.code();
+            let text = e.text();
+            set(&s, SignInStep::Failed, "The account was not added.", &text, code, "");
+        }
+    }
+}
+
+async fn browser_flow(s: &Arc<SignInSession>, root: &Path) -> Result<String, FlowErr> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let mut child = tokio::process::Command::new("python3")
+        .arg("-c")
+        .arg(BROWSER_SIGNIN_PY)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| FlowErr::Message(format!("Can't start the sign-in window ({e})")))?;
+    let stdout = child.stdout.take().ok_or_else(|| FlowErr::Message("The sign-in window has no output".into()))?;
+    let mut stderr = child.stderr.take().ok_or_else(|| FlowErr::Message("The sign-in window has no error output".into()))?;
+    // Drain stderr in the background: WebKitGTK writes there, and a full pipe would block the page.
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf).await;
+        String::from_utf8_lossy(&buf).trim().to_string()
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+    let (email, session_token) = loop {
+        let line = tokio::time::timeout(Duration::from_secs(15 * 60), lines.next_line())
+            .await
+            .map_err(|_| FlowErr::TimedOut)?
+            .map_err(|e| FlowErr::Message(format!("Can't read the sign-in window: {e}")))?;
+        let Some(line) = line else {
+            let err = err_task.await.unwrap_or_default();
+            return Err(FlowErr::Message(if err.contains("WebKitGTK") || err.contains("gi") || err.contains("Gtk") {
+                format!("{err}\nInstall: sudo pacman -S webkit2gtk-4.1 python-gobject")
+            } else if err.is_empty() {
+                "The sign-in window was closed before FxA handed over the session".into()
+            } else {
+                err
+            }));
+        };
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            if let (Some(em), Some(tok)) = (v["email"].as_str(), v["sessionToken"].as_str()) {
+                break (em.to_string(), tok.to_string());
+            }
+        }
+    };
+
+    set(s, SignInStep::Working, "Waiting for the sign-in to be confirmed in the browser…", "", "", "");
+    if let Ok(mut g) = s.state.try_lock() {
+        g.email = email.clone();
+        g.password_accepted = true;
+    }
+    let deadline = s.started + SIGNIN_TIMEOUT;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(FlowErr::TimedOut);
+        }
+        match fxa::session_verified(&session_token, None).await {
+            Ok(true) => break,
+            // The page may hand the token over before the person enters the emailed / authenticator code.
+            Ok(false) => {}
+            Err(e) if e.errno() != 0 => return Err(FlowErr::Fxa(e)),
+            Err(e) if e.blocked() || e.status() == 406 => return Err(FlowErr::TokenBlocked(e.message())),
+            Err(_) => {} // temporary failure: ask again in 3 seconds
+        }
+        tokio::select! {
+            _ = sleep(Duration::from_secs(3)) => {}
+            _ = cancelled(s) => return Err(FlowErr::Cancelled),
+        }
+    }
+
+    set(s, SignInStep::Working, "Getting the account token", "", "", "");
+    let mut token = fxa::oauth_token(&session_token, None).await;
+    for _ in 0..9 {
+        let unverified = matches!(&token, Err(e) if e.errno() == fxa::ERRNO_UNVERIFIED_ACCOUNT || e.errno() == fxa::ERRNO_UNVERIFIED_SESSION);
+        if !unverified {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        token = fxa::oauth_token(&session_token, None).await;
+    }
+    let tok = match token {
+        Ok(t) => t,
+        Err(e) if e.blocked() || e.status() == 406 => return Err(FlowErr::TokenBlocked(e.message())),
+        Err(e) => return Err(FlowErr::Fxa(e)),
+    };
+    let _ = fxa::destroy_session(&session_token, None).await;
+    let account = Account {
+        email: email.clone(),
+        access_token: tok.access_token,
+        refresh_token: tok.refresh_token,
+        obtained: SystemTime::now(),
+        expires_in: Duration::from_secs(tok.expires_in.max(0) as u64),
+    };
+    save_account(root, &account, true);
+    // Tokens are saved: close the browser window.
+    drop(child);
+    err_task.abort();
+    Ok(email)
 }
 
 /// Forwards Fastly's image CAPTCHA to the sign-in dialog and returns the characters the person types.

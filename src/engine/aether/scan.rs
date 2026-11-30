@@ -241,7 +241,7 @@ pub async fn scan(which: Which, say: Say<'_>) -> Result<(ScanBest, String), Stri
     let mut notes: Vec<String> = Vec::new();
     let mut last_err = String::from("nothing answered");
     for &k in kinds {
-        match scan_one(&store, k, Duration::from_secs(75), say).await {
+        match scan_one(&store, k, Duration::from_secs(55), say).await {
             Ok(list) => {
                 notes.push(format!("{} {}", k.key(), list.len()));
                 if best.as_ref().map_or(true, |(_, b)| list[0].ms < b.ms) {
