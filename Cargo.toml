@@ -50,6 +50,10 @@ embed-tor = []
 # executable, unpacked on first run. On Android both ride in lib/<abi>/ (libAether.so, libPsiphon.so).
 embed-aether = []
 
+# Bake sidecar/x-vpn-helper.bin (the elevated TUN helper built from helper/, plus sidecar/wintun.dll on Windows)
+# into the executable; unpacked on first use. CI builds the helper before bundling.
+embed-helper = []
+
 [profile.release]
 opt-level = "s"
 lto = true
