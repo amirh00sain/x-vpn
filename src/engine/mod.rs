@@ -1,11 +1,9 @@
 //! Engines: Tor (with bridges), Opera (Opera's free VPN, see opera/), VeePN (veepn/), Aether (WireGuard / MASQUE /
 //! ECH through Cloudflare WARP, aether/), Psiphon (through Aether's driver, aether/) and Auto (auto.rs: tries them
 //! all and lets the user pick). The UI only talks to `connect()` / `disconnect()` / `recover()` / `health()`.
-//! Every engine ends up as a SOCKS5 listener on 127.0.0.1, so system proxy and TUN work the same for all.
+//! Every engine ends up as a SOCKS5 listener on 127.0.0.1, so the system proxy works the same for all.
 //!
-//! Desktop connect: find a route to Tor (session.rs), verify it, then either
-//!   * system-proxy mode: set the system SOCKS5 proxy (sysproxy.rs), or
-//!   * TUN mode: start the elevated helper that routes the whole system into Tor's SOCKS port (tun.rs).
+//! Desktop connect: find a route to the engine, verify it, then set the system proxy (sysproxy.rs).
 //! Android: the same Tor start-up, then the VpnService's TUN fd goes to tun2proxy (tun_android.rs).
 //! The proxy itself only listens on 127.0.0.1; Android never sets a system proxy.
 
@@ -42,11 +40,7 @@ mod moat {
 }
 
 #[cfg(not(target_os = "android"))]
-mod helper;
-#[cfg(not(target_os = "android"))]
 mod sysproxy;
-#[cfg(not(target_os = "android"))]
-mod tun;
 #[cfg(target_os = "android")]
 mod tun_android;
 
@@ -188,6 +182,11 @@ impl Kind {
         }
     }
 
+    /// Command-line / menu name (`tor`, `opera`, `veepn`, `aether`, `psiphon`, `firefox`, `auto`) to a type.
+    pub fn parse(s: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.name().eq_ignore_ascii_case(s.trim()))
+    }
+
     fn code(self) -> u8 {
         match self {
             Kind::Tor => 0,
@@ -311,6 +310,34 @@ impl Active {
         }
     }
 
+    /// The locations the user can switch between while connected (empty for engines without a choice).
+    fn locations(&self) -> Vec<Loc> {
+        match self {
+            Active::Opera(i) => i.locations(),
+            Active::Veepn(i) => i.locations(),
+            Active::Firefox(i) => i.locations(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn current_location(&self) -> String {
+        match self {
+            Active::Opera(i) => i.current_location(),
+            Active::Veepn(i) => i.current_location(),
+            Active::Firefox(i) => i.current_location(),
+            _ => String::new(),
+        }
+    }
+
+    fn select_location(&self, id: &str) {
+        match self {
+            Active::Opera(i) => i.select_location(id),
+            Active::Veepn(i) => i.select_location(id),
+            Active::Firefox(i) => i.select_location(id),
+            _ => {}
+        }
+    }
+
     /// `graceful`: Tor saves its state on a normal exit (guards, circuit timeouts); a failed attempt just kills it.
     async fn stop(self, graceful: bool) {
         match self {
@@ -412,6 +439,11 @@ pub async fn disconnect() {
     let _ = rt().spawn(imp::disconnect()).await;
 }
 
+/// The app's own data folder (%APPDATA%/x-vpn, ~/.config/x-vpn, ...): the single-instance control file lives here.
+pub fn app_dir() -> std::path::PathBuf {
+    store::Store::open().root().to_path_buf()
+}
+
 pub fn recover() {
     update::cleanup();
     imp::recover()
@@ -422,6 +454,54 @@ pub use share::Info as Proxies;
 /// Local proxy ports while connected (`None` otherwise): HTTP, SOCKS5, and whether they are shared on the LAN.
 pub fn proxies() -> Option<Proxies> {
     share::info()
+}
+
+/// One location the connected engine can use (VeePN: a country / state, Opera: a region, Firefox: a city).
+#[derive(Clone, PartialEq, Debug)]
+pub struct Loc {
+    /// What `select_location` takes.
+    pub id: String,
+    /// What the chip shows.
+    pub name: String,
+}
+
+/// Country name for the two-letter codes the engines use; unknown codes are shown upper-cased.
+pub(crate) fn country_name(cc: &str) -> String {
+    let n = match cc.to_ascii_lowercase().as_str() {
+        "ae" => "UAE", "ar" => "Argentina", "at" => "Austria", "au" => "Australia", "be" => "Belgium", "bg" => "Bulgaria",
+        "br" => "Brazil", "ca" => "Canada", "ch" => "Switzerland", "cl" => "Chile", "co" => "Colombia", "cz" => "Czechia",
+        "de" => "Germany", "dk" => "Denmark", "ee" => "Estonia", "es" => "Spain", "fi" => "Finland", "fr" => "France",
+        "gb" | "uk" => "United Kingdom", "gr" => "Greece", "hk" => "Hong Kong", "hr" => "Croatia", "hu" => "Hungary",
+        "id" => "Indonesia", "ie" => "Ireland", "il" => "Israel", "in" => "India", "is" => "Iceland", "it" => "Italy",
+        "jp" => "Japan", "kr" => "South Korea", "lt" => "Lithuania", "lu" => "Luxembourg", "lv" => "Latvia", "md" => "Moldova",
+        "mx" => "Mexico", "my" => "Malaysia", "nl" => "Netherlands", "no" => "Norway", "nz" => "New Zealand", "pe" => "Peru",
+        "ph" => "Philippines", "pl" => "Poland", "pt" => "Portugal", "ro" => "Romania", "rs" => "Serbia", "se" => "Sweden",
+        "sg" => "Singapore", "sk" => "Slovakia", "th" => "Thailand", "tr" => "Turkey", "tw" => "Taiwan", "ua" => "Ukraine",
+        "us" => "United States", "vn" => "Vietnam", "za" => "South Africa",
+        "eu" => "Europe", "am" => "Americas", "as" => "Asia",
+        _ => return cc.to_ascii_uppercase(),
+    };
+    n.to_string()
+}
+
+/// `us-va` -> "United States · VA", `nl` -> "Netherlands", `nl/ams` -> "Netherlands · AMS".
+pub(crate) fn place_name(id: &str) -> String {
+    let mut it = id.splitn(2, |c| c == '-' || c == '/');
+    let cc = it.next().unwrap_or(id);
+    match it.next() {
+        Some(rest) if !rest.is_empty() => format!("{} · {}", country_name(cc), rest.to_ascii_uppercase()),
+        _ => country_name(cc),
+    }
+}
+
+/// The locations of the connected engine and the one in use. Empty list = this engine has no choice.
+pub fn locations() -> (Vec<Loc>, String) {
+    imp::locations()
+}
+
+/// Switches the connected engine to another location (new connections go there at once).
+pub async fn select_location(id: String) {
+    let _ = rt().spawn(async move { imp::select_location(&id) }).await;
 }
 
 /// Switches "Share on LAN" while connected (same ports, other bind address).
@@ -959,6 +1039,11 @@ mod imp {
     pub fn health(_: Prefs) -> Option<String> {
         None
     }
+    pub fn locations() -> (Vec<super::Loc>, String) {
+        let l = |id: &str| super::Loc { id: id.into(), name: super::place_name(id) };
+        (vec![l("nl"), l("de"), l("us-va"), l("jp"), l("gb"), l("fr"), l("ca")], "nl".into())
+    }
+    pub fn select_location(_: &str) {}
 }
 
 // ---------------------------------------------------------------- Android
@@ -1096,70 +1181,48 @@ mod imp {
             Some(format!("{} stopped. Tap to reconnect.", a.name()))
         }
     }
+
+    pub fn locations() -> (Vec<super::Loc>, String) {
+        let g = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        match g.as_ref() {
+            Some(a) => (a.locations(), a.current_location()),
+            None => (Vec::new(), String::new()),
+        }
+    }
+
+    pub fn select_location(id: &str) {
+        let g = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = g.as_ref() {
+            a.select_location(id);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Linux / Windows
 #[cfg(all(not(feature = "demo"), not(target_os = "android")))]
 mod imp {
-    use super::{moat, share, store::Store, sysproxy, tun, Active, Check, Kind, Launched, Prefs, Say};
+    use super::{moat, share, store::Store, sysproxy, Active, Kind, Launched, Loc, Prefs, Say};
     use std::sync::Mutex;
 
     static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
-    static TUN: Mutex<Option<tun::Session>> = Mutex::new(None);
 
     pub async fn connect(prefs: Prefs, say: Say<'_>) -> Result<String, String> {
         disconnect().await;
         let store = Store::open();
-
-        // A kill switch left behind by a helper that was killed would block this very connection attempt.
-        if tun::stale_killswitch() {
-            say("Removing a leftover kill switch…".into());
-            tun::cleanup_stale(&store).await?;
-        }
 
         let l = if prefs.kind == Kind::Auto {
             super::auto::run(prefs, say).await?
         } else {
             super::launch_engine(prefs.kind, prefs, &store, say).await?
         };
-        let Launched { kind, active, port, note, check, bridge } = l;
-        let bypass = if prefs.tun {
-            say("Preparing the tunnel…".into());
-            let r: Result<Vec<String>, String> = match &active {
-                Active::Tor(inst) => tun::bypass_list(&bridge, inst).await,
-                Active::Opera(i) => Ok(i.bypass_cidrs()),
-                Active::Veepn(i) => Ok(i.bypass_cidrs()),
-                Active::Aether(i) | Active::Psiphon(i) => Ok(i.bypass_cidrs()),
-                Active::Firefox(i) => Ok(i.bypass_cidrs()),
-            };
-            match r {
-                Ok(b) => b,
-                Err(e) => {
-                    active.stop(false).await;
-                    return Err(e);
-                }
-            }
-        } else {
-            Vec::new()
-        };
-        let verify = if check == Check::Tor { tun::Verify::Tor } else { tun::Verify::Generic };
-        finish(Prefs { kind, ..prefs }, active, port, bypass, verify, note, &store, say).await
+        let Launched { kind, active, port, note, .. } = l;
+        finish(Prefs { kind, ..prefs }, active, port, note, &store).await
     }
 
-    /// Same last step for all engines: system proxy or TUN, pointed at the engine's SOCKS port.
-    #[allow(clippy::too_many_arguments)]
-    async fn finish(
-        prefs: Prefs,
-        active: Active,
-        port: u16,
-        bypass: Vec<String>,
-        verify: tun::Verify,
-        note: String,
-        store: &Store,
-        say: Say<'_>,
-    ) -> Result<String, String> {
+    /// Same last step for all engines: the system proxy, pointed at the engine's SOCKS port.
+    async fn finish(prefs: Prefs, active: Active, port: u16, note: String, store: &Store) -> Result<String, String> {
         let tor_extras = matches!(active, Active::Tor(_));
-        // Everything (system proxy gateway, TUN) goes through the traffic meter in front of the engine's port.
+        // Everything (system proxy gateway) goes through the traffic meter in front of the engine's port.
         let port = match super::meter::start(port).await {
             Ok(p) => p,
             Err(e) => {
@@ -1175,20 +1238,7 @@ mod imp {
                 return Err(e);
             }
         };
-        let result = if prefs.tun {
-            match tun::start(port, &bypass, prefs.kill_switch, verify, store, say).await {
-                Ok((s, warn)) => {
-                    *TUN.lock().unwrap() = Some(s);
-                    let ir = if prefs.bypass_ir { " · .ir bypass works in system-proxy mode only" } else { "" };
-                    let ks = if prefs.kill_switch { " · kill switch on" } else { "" };
-                    Ok(format!("{note} · TUN is on{ks}{ir}{warn}"))
-                }
-                Err(e) => Err(e),
-            }
-        } else {
-            sysproxy::enable(gw.http, gw.socks, prefs.bypass_ir, store).map(|r| format!("{note} · {r}"))
-        };
-        match result {
+        match sysproxy::enable(gw.http, gw.socks, prefs.bypass_ir, store).map(|r| format!("{note} · {r}")) {
             Ok(msg) => {
                 *ACTIVE.lock().unwrap() = Some(active);
                 if tor_extras {
@@ -1215,11 +1265,6 @@ mod imp {
         share::stop().await;
         super::meter::stop();
         sysproxy::disable(&Store::open());
-        // routes/DNS first, then the engine (otherwise traffic would be sent into a dead proxy)
-        let t = TUN.lock().unwrap().take();
-        if let Some(t) = t {
-            tun::stop(t).await;
-        }
         let a = ACTIVE.lock().unwrap().take();
         if let Some(a) = a {
             a.stop(true).await;
@@ -1231,37 +1276,28 @@ mod imp {
         sysproxy::disable(&Store::open());
     }
 
-    pub fn health(prefs: Prefs) -> Option<String> {
-        let mut engine: Option<&'static str> = None;
-        if let Ok(mut g) = ACTIVE.lock() {
-            if let Some(a) = g.as_mut() {
-                if !a.alive() {
-                    engine = Some(a.name());
-                }
-            }
-        }
-        let mut tun_on = false;
-        let mut helper_dead = false;
-        if let Ok(mut g) = TUN.lock() {
-            if let Some(t) = g.as_mut() {
-                tun_on = true;
-                if !t.healthy() {
-                    helper_dead = true;
-                }
-            }
-        }
-        let what = match (engine, helper_dead) {
-            (Some(n), _) => format!("{n} stopped"),
-            (None, true) => "The TUN helper stopped".to_string(),
-            _ => return None,
-        };
-        let tail = if tun_on && prefs.kill_switch {
-            "Traffic is blocked by the kill switch. Tap to reconnect."
-        } else if tun_on {
-            "Traffic may be going direct. Tap to reconnect."
+    pub fn health(_: Prefs) -> Option<String> {
+        let mut g = ACTIVE.lock().ok()?;
+        let a = g.as_mut()?;
+        if a.alive() {
+            None
         } else {
-            "Tap to reconnect."
-        };
-        Some(format!("{what}. {tail}"))
+            Some(format!("{} stopped. Tap to reconnect.", a.name()))
+        }
+    }
+
+    pub fn locations() -> (Vec<Loc>, String) {
+        let g = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        match g.as_ref() {
+            Some(a) => (a.locations(), a.current_location()),
+            None => (Vec::new(), String::new()),
+        }
+    }
+
+    pub fn select_location(id: &str) {
+        let g = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = g.as_ref() {
+            a.select_location(id);
+        }
     }
 }

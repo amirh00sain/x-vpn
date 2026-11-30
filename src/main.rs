@@ -2,6 +2,8 @@ use dioxus::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod engine;
+#[cfg(feature = "desktop")]
+mod ipc;
 mod platform;
 
 use engine::{AScan, AutoRow, AutoState, FirefoxLoginStep, Kind, Prefs, Reg, Release, ScanBest, Status};
@@ -9,6 +11,58 @@ use engine::{AScan, AutoRow, AutoState, FirefoxLoginStep, Kind, Prefs, Reg, Rele
 // The stylesheet is compiled into the executable. `asset!()` would put it in an `assets/` folder next to the
 // exe, and the portable exe / AppImage copy only the binary, which left the app completely unstyled.
 const MAIN_CSS: &str = include_str!("../assets/main.css");
+
+/// Wheel-to-horizontal (eased) and mouse drag for the `#locs` row, plus `xvLocCenter()` to glide to the active chip.
+const LOCS_JS: &str = r#"(function(){
+if(window.__xvLocs)return;window.__xvLocs=1;
+var tgt=null,raf=0,drag=null,moved=false;
+function row(){return document.getElementById('locs')}
+function clamp(e,v){return Math.max(0,Math.min(e.scrollWidth-e.clientWidth,v))}
+function step(){var e=row();if(!e||tgt===null){raf=0;return}
+ var d=tgt-e.scrollLeft;if(Math.abs(d)<.4){e.scrollLeft=tgt;tgt=null;raf=0;return}
+ e.scrollLeft+=d*.16;raf=requestAnimationFrame(step)}
+function go(e,v){tgt=clamp(e,v);if(!raf)raf=requestAnimationFrame(step)}
+document.addEventListener('wheel',function(ev){var e=ev.target.closest&&ev.target.closest('#locs');if(!e||ev.ctrlKey)return;
+ if(e.scrollWidth<=e.clientWidth)return;ev.preventDefault();
+ var k=ev.deltaMode===1?34:ev.deltaMode===2?e.clientWidth:1;
+ var d=(Math.abs(ev.deltaX)>Math.abs(ev.deltaY)?ev.deltaX:ev.deltaY)*k;
+ go(e,(tgt===null?e.scrollLeft:tgt)+d)},{passive:false});
+document.addEventListener('pointerdown',function(ev){if(ev.pointerType!=='mouse'||ev.button!==0)return;
+ var e=ev.target.closest&&ev.target.closest('#locs');if(!e)return;
+ drag={e:e,x:ev.clientX,l:e.scrollLeft};moved=false;tgt=null});
+document.addEventListener('pointermove',function(ev){if(!drag)return;var d=ev.clientX-drag.x;
+ if(Math.abs(d)>5){moved=true;drag.e.classList.add('drag')}
+ if(moved)drag.e.scrollLeft=clamp(drag.e,drag.l-d)});
+function end(){if(!drag)return;drag.e.classList.remove('drag');drag=null}
+document.addEventListener('pointerup',end);document.addEventListener('pointercancel',end);
+document.addEventListener('click',function(ev){if(moved){ev.stopPropagation();ev.preventDefault();moved=false}},true);
+window.xvLocCenter=function(){var e=row();if(!e)return;var a=e.querySelector('.loc.on');if(!a)return;
+ go(e,a.offsetLeft-(e.clientWidth-a.offsetWidth)/2)};
+setTimeout(function(){window.xvLocCenter&&window.xvLocCenter()},60);
+})()"#;
+
+/// Light / dark theme. `xvThemeToggle(x, y)` flips it with a circular reveal from the button (View Transitions where the
+/// web view has them, otherwise a smooth colour cross-fade), and remembers the choice.
+const THEME_JS: &str = r#"(function(){
+if(window.xvThemeToggle)return;
+var root=document.documentElement;
+function set(t){root.setAttribute('data-theme',t);try{localStorage.setItem('xvtheme',t)}catch(e){}}
+try{var s=localStorage.getItem('xvtheme');if(s==='light'||s==='dark')root.setAttribute('data-theme',s);else root.setAttribute('data-theme','dark')}catch(e){root.setAttribute('data-theme','dark')}
+window.xvThemeToggle=function(x,y){
+ var t=root.getAttribute('data-theme')==='light'?'dark':'light';
+ var calm=matchMedia('(prefers-reduced-motion:reduce)').matches;
+ if(!calm&&document.startViewTransition){
+  root.style.setProperty('--tx',x+'px');root.style.setProperty('--ty',y+'px');
+  try{document.startViewTransition(function(){set(t)});return}catch(e){}
+ }
+ root.classList.add('tt');set(t);
+ setTimeout(function(){root.classList.remove('tt')},800);
+};
+})()"#;
+
+/// The tray icon (32x32 RGBA, from icons/32x32.png).
+#[cfg(feature = "desktop")]
+const TRAY_RGBA: &[u8] = include_bytes!("../icons/tray32.rgba");
 
 // Icons (Material "settings", Simple Icons Telegram / GitHub, musicxs "home")
 const I_HOME: &str = "M3 11.5 12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z";
@@ -119,6 +173,8 @@ struct Ctx {
     ip: Signal<IpUi>,
     /// (upload, download) in bytes per second
     speed: Signal<(u64, u64)>,
+    /// Saved settings are loaded (commands from the tray / command line wait for it).
+    ready: Signal<bool>,
 }
 
 /// AppImage only: the CI step "Make the AppImage distro-independent" rewrites the absolute `/usr`
@@ -142,10 +198,25 @@ fn main() {
     enter_appdir();
     #[cfg(feature = "desktop")]
     {
-        use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
+        // A copy is already running (tray / launcher action / second click): hand it the command and leave.
+        let cmd = ipc::command_from_args();
+        if ipc::forward(&cmd) {
+            return;
+        }
+        // Nothing is running, so there is nothing to disconnect or quit.
+        if cmd == "disconnect" || cmd == "quit" {
+            return;
+        }
+        ipc::push_list(&cmd);
+    }
+    #[cfg(feature = "desktop")]
+    {
+        use dioxus::desktop::{Config, LogicalSize, WindowBuilder, WindowCloseBehaviour};
         dioxus::LaunchBuilder::desktop()
             .with_cfg(
-                Config::new().with_menu(None).with_window(
+                // Closing the window hides it; while the VPN is on the app keeps running (tray icon). With the VPN off
+                // a hidden window means the app is done, see `use_desktop`.
+                Config::new().with_menu(None).with_close_behaviour(WindowCloseBehaviour::WindowHides).with_window(
                     WindowBuilder::new()
                         .with_title("X VPN")
                         .with_inner_size(LogicalSize::new(440.0, 780.0))
@@ -217,6 +288,117 @@ fn toggle(ctx: Ctx) {
         }
     }
 }
+
+/// One command from the tray menu, the command line or a second launch (see ipc.rs).
+#[cfg(feature = "desktop")]
+fn run_cmd(ctx: Ctx, cmd: &str) {
+    let mut prefs = ctx.prefs;
+    let status = *ctx.status.peek();
+    match cmd {
+        "show" => {
+            let w = dioxus::desktop::window();
+            w.set_visible(true);
+            w.set_minimized(false);
+            w.set_focus();
+        }
+        "connect" => {
+            if status == Status::Off {
+                toggle(ctx);
+            }
+        }
+        "disconnect" => {
+            if status != Status::Off {
+                toggle(ctx);
+            }
+        }
+        "toggle" => toggle(ctx),
+        "quit" => {
+            spawn(async move {
+                match status {
+                    Status::Connecting => engine::cancel().await,
+                    Status::On => engine::disconnect().await,
+                    Status::Off => {}
+                }
+                ipc::cleanup();
+                std::process::exit(0);
+            });
+        }
+        c => {
+            if let Some(k) = c.strip_prefix("type:").and_then(Kind::parse) {
+                let mut n = prefs();
+                n.kind = k;
+                prefs.set(n);
+                save(n);
+            }
+        }
+    }
+}
+
+/// Desktop only: tray icon (Show / Connect / Disconnect / Type / Quit), the single-instance command socket, and the
+/// background rule: the window only hides when closed, and once the VPN is off a hidden app ends.
+#[cfg(feature = "desktop")]
+fn use_desktop(ctx: Ctx) {
+    use dioxus::desktop::{
+        muda::{Menu, MenuItem, PredefinedMenuItem, Submenu},
+        trayicon::{init_tray_icon, DioxusTrayIcon},
+        use_tray_menu_event_handler,
+    };
+
+    // The tray menu. If the system has no tray support (missing appindicator library) this stays `None` and the app
+    // simply works without it; starting the app again still brings the window back.
+    let _tray = use_hook(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let item = |id: &str, text: &str| MenuItem::with_id(id, text, true, None);
+            let menu = Menu::new();
+            let types = Submenu::new("Type", true);
+            for k in Kind::ALL {
+                let _ = types.append(&item(&format!("type:{}", k.name().to_ascii_lowercase()), k.name()));
+            }
+            let _ = menu.append(&item("show", "Open X VPN"));
+            let _ = menu.append(&PredefinedMenuItem::separator());
+            let _ = menu.append(&item("connect", "Connect"));
+            let _ = menu.append(&item("disconnect", "Disconnect"));
+            let _ = menu.append(&types);
+            let _ = menu.append(&PredefinedMenuItem::separator());
+            let _ = menu.append(&item("quit", "Quit"));
+            let icon = DioxusTrayIcon::from_rgba(TRAY_RGBA.to_vec(), 32, 32).ok();
+            std::rc::Rc::new(init_tray_icon(menu, icon))
+        }))
+        .ok()
+    });
+    use_tray_menu_event_handler(move |ev| ipc::push(ev.id.0.clone()));
+
+    use_future(move || async move {
+        ipc::serve().await;
+    });
+
+    // Commands (wait until the saved settings are in, so "type:" and "connect" act on the real preferences).
+    use_future(move || async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if !*ctx.ready.peek() {
+                continue;
+            }
+            while let Some(c) = ipc::pop() {
+                run_cmd(ctx, &c);
+            }
+        }
+    });
+
+    // Closing the window only hides it. Connected: keep running in the background. VPN off + hidden: nothing left to do.
+    use_future(move || async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if *ctx.ready.peek() && *ctx.status.peek() == Status::Off && !dioxus::desktop::window().is_visible() {
+                ipc::cleanup();
+                std::process::exit(0);
+            }
+        }
+    });
+}
+
+#[cfg(not(feature = "desktop"))]
+fn use_desktop(_: Ctx) {}
 
 fn slot(ctx: Ctx, i: usize) -> (Signal<ScanUi>, Signal<Option<ScanBest>>) {
     match i {
@@ -347,6 +529,7 @@ fn App() -> Element {
         auto: Signal::new(Vec::new()),
         ip: Signal::new(IpUi::None),
         speed: Signal::new((0, 0)),
+        ready: Signal::new(false),
     });
 
     // Load saved prefs, then honour "connect on launch".
@@ -371,9 +554,23 @@ fn App() -> Element {
         if ctx.prefs.peek().auto_connect {
             toggle(ctx);
         }
+        let mut ready = ctx.ready;
+        ready.set(true);
     });
 
-    // While connected, notice an engine / helper that died on its own (the kill switch keeps traffic blocked).
+    // Light / dark theme: apply the saved one, and define the toggle.
+    use_future(move || async move {
+        let _ = document::eval(THEME_JS);
+    });
+
+    use_desktop(ctx);
+
+    // The location row: mouse wheel scrolls it sideways (eased), a mouse can drag it, touch is native.
+    use_future(move || async move {
+        let _ = document::eval(LOCS_JS);
+    });
+
+    // While connected, notice an engine that died on its own (the kill switch keeps traffic blocked).
     use_future(move || async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -432,7 +629,11 @@ fn App() -> Element {
         }
     });
 
-    let app_class = if (ctx.status)() == Status::On { "app on" } else { "app" };
+    let app_class = format!(
+        "app{}{}",
+        if (ctx.status)() == Status::On { " on" } else { "" },
+        if tab() == 0 { " t0" } else { "" }
+    );
     let scanner = (ctx.prefs)().scanner;
     // Tabs are 0 Home, 1 Scan, 2 Settings; the highlight position skips Scan while it is hidden.
     let pos = if scanner { tab() } else if tab() == 2 { 1 } else { 0 };
@@ -464,6 +665,18 @@ fn App() -> Element {
                         }
                     }
                 },
+            }
+            // Theme (top right of Home): light = blue and white, dark = black. Animated, see THEME_JS.
+            button { class: if tab() == 0 { "themeb" } else { "themeb hide" }, aria_label: "Change theme", title: "Light / dark",
+                onclick: move |e: MouseEvent| {
+                    let p = e.client_coordinates();
+                    let _ = document::eval(&format!("window.xvThemeToggle&&window.xvThemeToggle({},{})", p.x as i32, p.y as i32));
+                },
+                svg { class: "ic mn", view_box: "0 0 24 24", path { d: "M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a.6.6 0 0 0-.8-.7A9.5 9.5 0 1 0 21.2 15a.6.6 0 0 0-.7-.8z" } }
+                svg { class: "ic sn", view_box: "0 0 24 24",
+                    circle { cx: "12", cy: "12", r: "4.2" }
+                    path { d: "M12 2.5v2.4M12 19.1v2.4M2.5 12h2.4M19.1 12h2.4M5.3 5.3 7 7M17 17l1.7 1.7M18.7 5.3 17 7M7 17l-1.7 1.7" }
+                }
             }
             // Proxy ports + "Share on LAN": top left of Home, only while connected.
             if (ctx.status)() == Status::On && tab() == 0 {
@@ -501,6 +714,51 @@ fn App() -> Element {
     }
 }
 
+/// Switches the connected engine to location `i` of `locs`. The chip turns green at once; the IP under the
+/// button is read again once the engine has moved.
+fn pick_loc(ctx: Ctx, mut sel: Signal<String>, locs: Signal<Vec<engine::Loc>>, i: usize) {
+    let Some(l) = locs.peek().get(i).cloned() else { return };
+    if *sel.peek() == l.id {
+        return;
+    }
+    sel.set(l.id.clone());
+    spawn(async move {
+        engine::select_location(l.id).await;
+        fetch_ip(ctx);
+    });
+}
+
+/// Above the connect button while connected: the locations of the engine in use (VeePN, Opera, Firefox), one chip
+/// each with a pin icon. Scrolls sideways (finger, mouse wheel, drag); the active chip is kept centred.
+#[component]
+fn LocRow() -> Element {
+    let ctx: Ctx = use_context();
+    let locs = use_signal(|| engine::locations().0);
+    let sel = use_signal(|| engine::locations().1);
+    use_effect(move || {
+        let _ = sel();
+        let _ = document::eval("window.xvLocCenter&&window.xvLocCenter()");
+    });
+    let list = locs();
+    if list.len() < 2 {
+        return rsx! {};
+    }
+    rsx! {
+        div { class: "locs rise", id: "locs", style: "--d:1", role: "listbox", aria_label: "Locations",
+            for (i, l) in list.iter().enumerate() {
+                button { key: "{l.id}", class: if sel() == l.id { "loc on" } else { "loc" }, role: "option",
+                    onclick: move |_| pick_loc(ctx, sel, locs, i),
+                    svg { view_box: "0 0 24 24",
+                        path { d: "M12 21s-7-6.1-7-11.2a7 7 0 0 1 14 0C19 14.9 12 21 12 21z" }
+                        circle { cx: "12", cy: "9.8", r: "2.5" }
+                    }
+                    span { "{l.name}" }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 fn HomeTab() -> Element {
     let ctx: Ctx = use_context();
@@ -529,6 +787,7 @@ fn HomeTab() -> Element {
 
     rsx! {
         div { class: "home",
+            if status == Status::On { LocRow {} }
             button { class: "{orb} rise", aria_label: "Connect", onclick: move |_| toggle(ctx),
                 svg { class: "pw", view_box: "0 0 24 24",
                     path { d: "M12 3v9" }

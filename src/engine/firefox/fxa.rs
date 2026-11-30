@@ -17,6 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const FXA_HOST: &str = "api.accounts.firefox.com";
 const FXA_BASE: &str = "https://api.accounts.firefox.com/v1";
+/// Firefox's separate OAuth server: `POST /v1/token` is where a refresh token is exchanged for a new access token.
+pub const OAUTH_HOST: &str = "oauth.accounts.firefox.com";
 const CLIENT_ID: &str = "5882386c6d801776"; // Firefox's own built-in-VPN OAuth client id
 const SCOPE: &str = "profile https://identity.mozilla.com/apps/vpn";
 const PROTO: &str = "identity.mozilla.com/picl/v1/";
@@ -95,20 +97,26 @@ fn split_url(url: &str) -> Result<(String, String, u16), String> {
     Ok((format!("/{path}"), host.to_string(), 443))
 }
 
-/// One POST to an FxA JSON endpoint, with an optional `Authorization` header (Bearer or Hawk).
-/// `upstream`: a local Tor SOCKS port to dial through, for "Firefox via Tor".
-async fn post(path: &str, body: &Value, auth: Option<&str>, upstream: Option<u16>) -> Result<(u16, Value), String> {
+/// One POST to a JSON endpoint of `host`, with an optional `Authorization` header (Bearer or Hawk).
+/// `path` is the full path including `/v1`. `upstream`: a local Tor SOCKS port to dial through.
+async fn post_to(host: &str, path: &str, body: &Value, auth: Option<&str>, upstream: Option<u16>) -> Result<(u16, Value), String> {
     let body_str = body.to_string();
     let secs = if upstream.is_some() { 30 } else { 20 };
-    let addr = resolve(FXA_HOST, upstream).await?;
-    let mut s = tls::connect_via(upstream, addr, tls::std_config(), name(FXA_HOST)?, secs).await?;
+    let addr = resolve(host, upstream).await?;
+    let mut s = tls::connect_via(upstream, addr, tls::std_config(), name(host)?, secs).await?;
     let mut headers: Vec<(&str, String)> = vec![("Content-Type", "application/json".into())];
     if let Some(a) = auth {
         headers.push(("Authorization", a.to_string()));
     }
-    let resp = tls::http(&mut s, FXA_HOST, "POST", path, &headers, body_str.as_bytes()).await?;
+    let resp = tls::http(&mut s, host, "POST", path, &headers, body_str.as_bytes()).await?;
     let v: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
     Ok((resp.status, v))
+}
+
+/// One POST to an FxA auth-server endpoint. `path` is relative to `/v1` (e.g. `/account/login`): the `/v1` prefix
+/// has to be on the wire, and it is also part of what the HAWK signature covers (see the callers).
+async fn post(path: &str, body: &Value, auth: Option<&str>, upstream: Option<u16>) -> Result<(u16, Value), String> {
+    post_to(FXA_HOST, &format!("/v1{path}"), body, auth, upstream).await
 }
 
 /// Plain system DNS normally; with a Tor `upstream` the system resolver may itself be censored, so the
@@ -156,32 +164,38 @@ pub struct LoginResult {
 /// `POST /account/login`: signs in with email + password. `verified: false` means FxA is emailing a
 /// confirmation code; call `verify_session_code` with it next.
 pub async fn login(email: &str, password: &str, upstream: Option<u16>) -> Result<LoginResult, String> {
-    let auth_pw = derive_auth_pw(email, password);
-    let body = serde_json::json!({
-        "email": email,
-        "authPW": hex(&auth_pw),
-        "verificationMethod": "email-2fa",
-    });
-    let (status, v) = post("/account/login", &body, None, upstream).await?;
-    if status != 200 {
-        // A server that doesn't know verificationMethod answers "invalid parameter" (errno 107): retry plain.
-        if v.get("errno").and_then(Value::as_i64) == Some(107) {
-            let body = serde_json::json!({ "email": email, "authPW": hex(&auth_pw) });
-            let (status, v) = post("/account/login", &body, None, upstream).await?;
-            if status != 200 {
-                return Err(api_err(status, &v));
-            }
+    let mut email = email.to_string();
+    let mut retried_case = false;
+    let mut plain = false;
+    loop {
+        let auth_pw = derive_auth_pw(&email, password);
+        let mut body = serde_json::json!({ "email": email, "authPW": hex(&auth_pw) });
+        if !plain {
+            body["verificationMethod"] = Value::from("email-2fa");
+        }
+        let (status, v) = post("/account/login", &body, None, upstream).await?;
+        if status == 200 {
             return Ok(LoginResult {
                 session_token: v["sessionToken"].as_str().unwrap_or_default().to_string(),
                 verified: v["verified"].as_bool().unwrap_or(false),
             });
         }
+        let errno = v.get("errno").and_then(Value::as_i64).unwrap_or(0);
+        // errno 120: the account exists under a different letter case; FxA tells which one, sign in with that.
+        if errno == 120 && !retried_case {
+            if let Some(canon) = v.pointer("/email").and_then(Value::as_str).or_else(|| v.pointer("/info").and_then(Value::as_str)) {
+                email = canon.to_string();
+                retried_case = true;
+                continue;
+            }
+        }
+        // A server that doesn't know verificationMethod answers "invalid parameter" (errno 107): retry plain.
+        if errno == 107 && !plain {
+            plain = true;
+            continue;
+        }
         return Err(api_err(status, &v));
     }
-    Ok(LoginResult {
-        session_token: v["sessionToken"].as_str().unwrap_or_default().to_string(),
-        verified: v["verified"].as_bool().unwrap_or(false),
-    })
 }
 
 /// `POST /session/verify_code`: the code FxA emailed after `login`.
@@ -235,7 +249,11 @@ pub async fn refresh_token(refresh_token: &str, upstream: Option<u16>) -> Result
         "refresh_token": refresh_token,
         "scope": SCOPE,
     });
-    let (status, v) = post("/oauth/token", &body, None, upstream).await?;
+    // Firefox's OAuth server first; if it can't be reached or doesn't take it, the auth server's own /v1/oauth/token.
+    let (status, v) = match post_to(OAUTH_HOST, "/v1/token", &body, None, upstream).await {
+        Ok((200, v)) => (200, v),
+        _ => post("/oauth/token", &body, None, upstream).await?,
+    };
     if status != 200 {
         return Err(api_err(status, &v));
     }

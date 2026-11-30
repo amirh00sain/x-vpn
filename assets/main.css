@@ -1,7 +1,14 @@
 /* X VPN — UI tokens and dock ported from musicxs. Performance rules: animate only opacity/transform (composited),
    no filter:blur animations, no backdrop-filter, no box-shadow animations — those repainted the whole screen
    every frame in WebView / WebKitGTK and made tab switching stutter. */
-:root{--bg:#000;--fg:#fff;--mut:#98989f;--card:#080808;--line:#26262a;--glass:rgba(34,34,38,.72);--red:#fa2d48;--green:#30d158;--hi:#000;color-scheme:dark}
+:root{--bg:#000;--fg:#fff;--mut:#98989f;--card:#080808;--line:#26262a;--glass:rgba(34,34,38,.72);--red:#fa2d48;--green:#30d158;--hi:#000;color-scheme:dark;
+  --acc:#fa2d48;--onacc:#000;--ov:255,255,255;--orb:#16161a;--pop:#1c1c20;--pop-line:#34343a;--hov:#0e0e10;--tabbg:rgba(28,28,32,.96);
+  --scrim:rgba(0,0,0,.55);--shadow:rgba(0,0,0,.7);--glow-a:250,45,72;--glow-b:48,209,88;--orb-on-bg:#16161a;--orb-on-fg:var(--green);
+  --spring:cubic-bezier(.32,.72,0,1);--bounce:cubic-bezier(.34,1.45,.5,1)}
+/* Light theme: blue and white. Blue is the accent (idle orb, tabs); a live connection fills the orb solid blue. */
+:root[data-theme=light]{--bg:#f3f7ff;--fg:#0a1a3a;--mut:#5d6f93;--card:#ffffff;--line:#d5e1f7;--glass:rgba(255,255,255,.8);--red:#e5304a;--green:#1f6feb;--hi:#e4eeff;color-scheme:light;
+  --acc:#2f7bff;--onacc:#fff;--ov:10,26,58;--orb:#ffffff;--pop:#ffffff;--pop-line:#cfdcf5;--hov:#eef4ff;--tabbg:rgba(255,255,255,.97);
+  --scrim:rgba(14,34,80,.28);--shadow:rgba(31,80,170,.22);--glow-a:47,123,255;--glow-b:31,111,235;--orb-on-bg:#1f6feb;--orb-on-fg:#fff}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 html,body{height:100%;margin:0;background:var(--bg);overscroll-behavior:none;touch-action:pan-x pan-y}
 body{font-family:-apple-system,"SF Pro Text","Inter","Segoe UI",system-ui,sans-serif;color:var(--fg);-webkit-font-smoothing:antialiased}
@@ -12,8 +19,8 @@ a{color:inherit;text-decoration:none}
 
 .app{position:relative;width:100%;height:100%;overflow:hidden;background:var(--bg);
   padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
-.screen{position:absolute;inset:0;opacity:0;visibility:hidden;pointer-events:none;transform:translate3d(0,8px,0);contain:layout paint;
-  transition:opacity .2s ease,transform .2s ease,visibility 0s linear .2s}
+.screen{position:absolute;inset:0;opacity:0;visibility:hidden;pointer-events:none;transform:translate3d(0,14px,0) scale(.985);contain:layout paint;
+  transition:opacity .42s var(--spring),transform .5s var(--spring),visibility 0s linear .42s}
 .screen.on{opacity:1;visibility:visible;pointer-events:auto;transform:none;transition-delay:0s}
 .scroll{position:absolute;inset:0;overflow-y:auto;overflow-x:hidden;padding:68px 0 150px;scrollbar-width:none;overscroll-behavior-y:contain}
 .scroll::-webkit-scrollbar{display:none}
@@ -23,32 +30,32 @@ h1{font-size:34px;line-height:1.1;font-weight:800;margin:6px 16px 14px;letter-sp
 h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 
 /* entrance: rise + fade (plays once at start; no blur) */
-.rise{animation:rise .6s cubic-bezier(.16,.84,.24,1) backwards;animation-delay:calc(var(--d,0)*70ms)}
+.rise{animation:rise .85s var(--spring) backwards;animation-delay:calc(var(--d,0)*90ms)}
 @keyframes rise{from{opacity:0;transform:translate3d(0,16px,0)}to{opacity:1;transform:none}}
 .press{transition:transform .6s cubic-bezier(.3,1.4,.5,1),opacity .35s}
 .press:active{transform:scale(.95);opacity:.85;transition-duration:.12s}
 
 /* ---------------- Home ---------------- */
 .glow{position:absolute;inset:0;pointer-events:none;will-change:opacity;transition:opacity .9s cubic-bezier(.32,.72,0,1)}
-.glow.r{background:radial-gradient(120% 55% at 50% -8%,rgba(250,45,72,.26),transparent 62%)}
-.glow.g{background:radial-gradient(120% 55% at 50% -8%,rgba(48,209,88,.24),transparent 62%);opacity:0}
+.glow.r{background:radial-gradient(120% 55% at 50% -8%,rgba(var(--glow-a),.26),transparent 62%)}
+.glow.g{background:radial-gradient(120% 55% at 50% -8%,rgba(var(--glow-b),.24),transparent 62%);opacity:0}
 .app.on .glow.g{opacity:1}.app.on .glow.r{opacity:0}
 
 .home{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:30px;padding-bottom:70px}
-.orb{position:relative;width:188px;height:188px;border-radius:50%;background:#16161a;
-  border:1px solid var(--line);display:grid;place-items:center;color:var(--red);
-  transition:color .5s,border-color .5s,box-shadow .6s,transform .45s cubic-bezier(.3,1.4,.5,1)}
+.orb{position:relative;width:188px;height:188px;border-radius:50%;background:var(--orb);
+  border:1px solid var(--line);display:grid;place-items:center;color:var(--acc);
+  transition:color .5s,background-color .5s,border-color .5s,box-shadow .6s,transform .55s var(--bounce)}
 .orb .pw{width:72px;height:72px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;
   transition:transform .6s cubic-bezier(.3,1.5,.5,1)}
 .orb:hover .pw{transform:scale(1.08)}
 .orb:active{transform:scale(.95)}
 .orb::before,.orb::after{content:"";position:absolute;inset:-1px;border-radius:50%;pointer-events:none;opacity:0}
-.orb.on{color:var(--green);border-color:rgba(48,209,88,.55);box-shadow:0 0 60px rgba(48,209,88,.22)}
-.orb.on::before,.orb.on::after{opacity:1;border:2px solid rgba(48,209,88,.45);will-change:transform,opacity;animation:ping 2.4s cubic-bezier(.2,.8,.2,1) 3}
+.orb.on{color:var(--orb-on-fg);background:var(--orb-on-bg);border-color:rgba(var(--glow-b),.55);box-shadow:0 0 60px rgba(var(--glow-b),.28)}
+.orb.on::before,.orb.on::after{opacity:1;border:2px solid rgba(var(--glow-b),.45);will-change:transform,opacity;animation:ping 2.4s cubic-bezier(.2,.8,.2,1) 3}
 .orb.on::after{animation-delay:1.2s}
 @keyframes ping{0%{transform:scale(1);opacity:.7}70%,100%{transform:scale(1.2);opacity:0}}
 .orb.busy{color:var(--fg);border-color:transparent}
-.orb.busy::before{opacity:1;border:2px solid transparent;border-top-color:var(--red);border-right-color:var(--red);inset:-2px;will-change:transform;animation:spin 1.05s linear infinite}
+.orb.busy::before{opacity:1;border:2px solid transparent;border-top-color:var(--acc);border-right-color:var(--acc);inset:-2px;will-change:transform;animation:spin 1.05s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 .orb.busy .pw{animation:breathe 1.4s ease-in-out infinite}
 @keyframes breathe{50%{transform:scale(.88);opacity:.6}}
@@ -76,18 +83,18 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 .li:active .sw i{width:33px}.li:active .sw.on i{transform:translateX(14px)}
 
 .slinks{display:flex;gap:8px;margin:22px 16px 0}
-.slinks a{flex:1;height:44px;border-radius:14px;display:grid;place-items:center;color:#fff;background:rgba(255,255,255,.09);
+.slinks a{flex:1;height:44px;border-radius:14px;display:grid;place-items:center;color:var(--fg);background:rgba(var(--ov),.09);
   transition:transform .35s cubic-bezier(.3,1.5,.5,1),background-color .3s}
 .slinks a .ic{width:22px;height:22px}
 .slinks a:active{transform:scale(.92)}
-.slinks a:focus-visible{outline:2px solid var(--red);outline-offset:2px}
+.slinks a:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 
 /* ---------------- Update button (top right, only while a newer release exists) ---------------- */
 .upd{position:absolute;z-index:11;top:calc(12px + env(safe-area-inset-top,0px));right:14px;width:44px;height:44px;border-radius:50%;
-  display:grid;place-items:center;color:#fff;background:rgba(255,255,255,.1);border:1px solid var(--line);
+  display:grid;place-items:center;color:var(--fg);background:rgba(var(--ov),.1);border:1px solid var(--line);
   animation:updin .55s cubic-bezier(.3,1.4,.5,1) backwards;transition:transform .35s cubic-bezier(.3,1.5,.5,1),background-color .3s}
 .upd .dl{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
-.upd::after{content:"";position:absolute;top:2px;right:2px;width:10px;height:10px;border-radius:50%;background:var(--red);box-shadow:0 0 0 2px #000}
+.upd::after{content:"";position:absolute;top:2px;right:2px;width:10px;height:10px;border-radius:50%;background:var(--red);box-shadow:0 0 0 2px var(--bg)}
 .upd:active{transform:scale(.9)}
 .upd:focus-visible{outline:2px solid var(--red);outline-offset:2px}
 .upd.busy{pointer-events:none;color:var(--green)}
@@ -97,18 +104,18 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 @keyframes updin{from{opacity:0;transform:scale(.6)}to{opacity:1;transform:none}}
 .st small.upn{color:var(--green);opacity:.9}
 .ver{margin:18px 16px 0;text-align:center;color:var(--mut);font-size:13px;opacity:.7}
-@media(hover:hover) and (pointer:fine){.upd:hover:not(:active){transform:scale(1.08);background:rgba(255,255,255,.16)}}
+@media(hover:hover) and (pointer:fine){.upd:hover:not(:active){transform:scale(1.08);background:rgba(var(--ov),.16)}}
 
 /* ---------------- Dock (floating glass tab bar) ---------------- */
 .dock{position:absolute;left:0;right:0;bottom:0;z-index:10;pointer-events:none;height:0}
 .tabs{pointer-events:auto;position:absolute;left:12px;right:12px;bottom:calc(10px + env(safe-area-inset-bottom,0px));height:58px;border-radius:29px;
-  background:rgba(28,28,32,.96);
+  background:var(--tabbg);
   border:1px solid var(--line);display:flex;overflow:hidden}
 .tabs .hl{position:absolute;top:4px;bottom:4px;left:4px;width:calc(50% - 4px);border-radius:25px;background:var(--hi);
-  transform:translateX(calc(var(--i)*100%));will-change:transform;transition:transform .32s cubic-bezier(.32,.72,0,1)}
+  transform:translateX(calc(var(--i)*100%));will-change:transform;transition:transform .55s var(--spring)}
 .tabs button{position:relative;flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;
   font-size:10.5px;font-weight:600;color:var(--fg);transition:color .3s,transform .3s}
-.tabs button.on{color:var(--red)}
+.tabs button.on{color:var(--acc)}
 .tabs button:active{transform:scale(.92)}
 .tabs .ic{width:25px;height:25px}
 .tabs.t3 .hl{width:calc(33.3333% - 2.667px)}
@@ -117,12 +124,12 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
   .tabs{left:50%;right:auto;width:440px;margin-left:-220px}
 }
 @media(hover:hover) and (pointer:fine){
-  .tabs button:hover:not(:active):not(.on){transform:scale(1.1);color:var(--red)}
+  .tabs button:hover:not(:active):not(.on){transform:scale(1.1);color:var(--acc)}
   .tabs button.on:hover:not(:active){transform:scale(1.1)}
-  .li:hover{background:#0e0e10}
+  .li:hover{background:var(--hov)}
   .slinks a:hover{transform:scale(1.06)}
-  .slinks a.tg:hover{background:#2aabee}
-  .slinks a.gh:hover{background:#3a3a40}
+  .slinks a.tg:hover{background:#2aabee;color:#fff}
+  .slinks a.gh:hover{background:#3a3a40;color:#fff}
   h2{transition:transform .55s,color .55s}h2:hover{transform:translateX(4px)}
 }
 @media(prefers-reduced-motion:reduce){*{animation-duration:.01ms!important;transition-duration:.01ms!important}}
@@ -131,42 +138,42 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 .grp.sel{position:relative;overflow:visible;z-index:25;margin-bottom:14px}
 .grp.sel .li{border-bottom:0;border-radius:16px}
 .li .val{display:flex;align-items:center;gap:6px;flex:none;color:var(--mut);font-size:15px;font-weight:500}
-.chev{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;transition:transform .28s cubic-bezier(.32,.72,0,1)}
+.chev{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;transition:transform .5s var(--spring)}
 .sel.open .chev{transform:rotate(180deg)}
-.scrim{position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.55)}
+.scrim{position:fixed;inset:0;z-index:20;background:var(--scrim);animation:fade .35s ease both}
 .gmenu{position:absolute;left:0;right:0;top:calc(100% + 8px);z-index:30;padding:6px;border-radius:20px;transform-origin:top center;
-  background:#1c1c20;border:1px solid #34343a;
-  box-shadow:0 22px 48px rgba(0,0,0,.7);
-  animation:gmenu .24s cubic-bezier(.16,.84,.24,1) both}
-@keyframes gmenu{from{opacity:0;transform:translateY(-8px) scale(.96)}to{opacity:1;transform:none}}
+  background:var(--pop);border:1px solid var(--pop-line);
+  box-shadow:0 22px 48px var(--shadow);
+  animation:gmenu .5s var(--spring) both}
+@keyframes gmenu{from{opacity:0;transform:translateY(-10px) scale(.94)}to{opacity:1;transform:none}}
 .gopt{display:flex;align-items:center;gap:12px;width:100%;padding:12px 14px;border-radius:14px;text-align:left;color:var(--fg);transition:background-color .2s}
 .gopt .t{flex:1;min-width:0}
 .gopt .t b{display:block;font-weight:600;font-size:16px}
 .gopt .t small{display:block;margin-top:2px;color:var(--mut);font-size:13.5px}
 .gopt .tick{width:20px;height:20px;flex:none;fill:none;stroke:var(--green);stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round;opacity:0;transform:scale(.6);transition:opacity .2s,transform .3s cubic-bezier(.3,1.4,.5,1)}
-.gopt.on{background:rgba(255,255,255,.1)}
+.gopt.on{background:rgba(var(--ov),.1)}
 .gopt.on .tick{opacity:1;transform:none}
-.gopt:active{background:rgba(255,255,255,.16)}
-@media (hover:hover){.gopt:hover{background:rgba(255,255,255,.08)}}
+.gopt:active{background:rgba(var(--ov),.16)}
+@media (hover:hover){.gopt:hover{background:rgba(var(--ov),.08)}}
 .gopt:focus-visible{outline:2px solid var(--red);outline-offset:-2px}
 
 /* ---------------- Proxy ports panel (top left, while connected) ---------------- */
 .netb{position:absolute;z-index:31;top:calc(12px + env(safe-area-inset-top,0px));left:14px;width:44px;height:44px;border-radius:50%;
-  display:grid;place-items:center;color:#fff;background:rgba(255,255,255,.1);border:1px solid var(--line);
+  display:grid;place-items:center;color:var(--fg);background:rgba(var(--ov),.1);border:1px solid var(--line);
   animation:updin .55s cubic-bezier(.3,1.4,.5,1) backwards;transition:transform .35s cubic-bezier(.3,1.5,.5,1),background-color .3s,color .3s}
 .netb .ic{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .netb.open{color:var(--green);background:rgba(48,209,88,.14)}
 .netb:focus-visible{outline:2px solid var(--red);outline-offset:2px}
 .npanel{position:absolute;z-index:30;left:14px;right:14px;top:calc(64px + env(safe-area-inset-top,0px));padding:6px;border-radius:20px;transform-origin:top left;
-  background:#1c1c20;border:1px solid #34343a;box-shadow:0 22px 48px rgba(0,0,0,.7);
-  animation:gmenu .24s cubic-bezier(.16,.84,.24,1) both}
-.npanel .li{border-bottom:1px solid rgba(255,255,255,.1);border-radius:14px 14px 0 0}
+  background:var(--pop);border:1px solid var(--pop-line);box-shadow:0 22px 48px var(--shadow);
+  animation:gmenu .5s var(--spring) both}
+.npanel .li{border-bottom:1px solid rgba(var(--ov),.1);border-radius:14px 14px 0 0}
 .pr{display:flex;align-items:center;gap:12px;width:100%;padding:13px 14px;border-radius:12px;text-align:left;color:var(--fg);transition:background-color .2s}
 .pr .k{width:68px;flex:none;color:var(--mut);font-size:13.5px;font-weight:600;letter-spacing:.02em}
 .pr .v{flex:1;min-width:0;font-size:16px;font-weight:500;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pr .cp{flex:none;color:var(--mut);font-size:13px}
-.pr:active{background:rgba(255,255,255,.12)}
-@media (hover:hover){.pr:hover{background:rgba(255,255,255,.07)}}
+.pr:active{background:rgba(var(--ov),.12)}
+@media (hover:hover){.pr:hover{background:rgba(var(--ov),.07)}}
 .nwarn{display:block;padding:8px 14px 10px;color:var(--mut);font-size:13px}
 
 /* ---------------- Home: IP + speed under the button ---------------- */
@@ -188,7 +195,7 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 .pill.bad{color:var(--red);border-color:rgba(250,45,72,.5);background:rgba(250,45,72,.12)}
 .pill.busy i{animation:breathe 1.2s ease-in-out infinite}
 .seg{position:absolute;z-index:5;top:calc(14px + env(safe-area-inset-top,0px));left:50%;transform:translateX(-50%);width:min(320px,calc(100% - 32px));display:flex;padding:4px;border-radius:14px;background:var(--card);border:1px solid var(--line)}
-.seg .hl{position:absolute;top:4px;bottom:4px;left:4px;width:calc(33.3333% - 2.667px);border-radius:11px;background:rgba(255,255,255,.12);transform:translateX(calc(var(--i)*100%));transition:transform .3s cubic-bezier(.3,1.2,.5,1)}
+.seg .hl{position:absolute;top:4px;bottom:4px;left:4px;width:calc(33.3333% - 2.667px);border-radius:11px;background:rgba(var(--ov),.12);transform:translateX(calc(var(--i)*100%));transition:transform .5s var(--spring)}
 .seg button{position:relative;flex:1;padding:8px 0;font-size:14px;font-weight:600;color:var(--mut)}
 .seg button.on{color:var(--fg)}
 .grp.acc{margin-bottom:14px}
@@ -196,11 +203,11 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 .acc .accb{padding:4px 14px 14px;border-top:1px solid var(--line)}
 .acc.open .chev{transform:rotate(180deg)}
 .addrow{display:flex;gap:8px;margin-top:10px}
-.addrow input{flex:1;min-width:0;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:rgba(255,255,255,.06);color:var(--fg);font:inherit;font-size:15px;outline:0}
+.addrow input{flex:1;min-width:0;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:rgba(var(--ov),.06);color:var(--fg);font:inherit;font-size:15px;outline:0}
 .addrow input:focus{border-color:var(--green)}
-.add{padding:0 16px;border-radius:12px;background:var(--green);color:#000;font-weight:700}
+.add{padding:0 16px;border-radius:12px;background:var(--green);color:var(--onacc);font-weight:700}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
-.chip2{padding:6px 10px;border-radius:999px;background:rgba(255,255,255,.08);font-size:13px}
+.chip2{padding:6px 10px;border-radius:999px;background:rgba(var(--ov),.08);font-size:13px}
 .alist{display:flex;flex-direction:column;gap:8px;width:calc(100% - 32px);max-width:400px;margin-top:6px}
 .arow{display:flex;align-items:center;gap:12px;padding:11px 14px;border-radius:14px;background:var(--card);border:1px solid var(--line);text-align:left}
 .arow .t{flex:1;min-width:0}
@@ -213,3 +220,61 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 .arow.bad{opacity:.5}
 .arow.wait .spin{width:16px;height:16px;border-radius:50%;border:2px solid transparent;border-top-color:var(--fg);animation:spin .9s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
+
+/* ---------------- Location chips (above the connect button, scroll sideways) ---------------- */
+.locs{position:relative;display:flex;gap:10px;width:min(440px,calc(100% - 16px));padding:6px 22px;margin:-6px 0;
+  overflow-x:auto;overflow-y:hidden;scrollbar-width:none;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;touch-action:pan-x;
+  user-select:none;-webkit-user-select:none;cursor:grab;
+  -webkit-mask-image:linear-gradient(90deg,transparent 0,#000 22px,#000 calc(100% - 22px),transparent 100%);
+  mask-image:linear-gradient(90deg,transparent 0,#000 22px,#000 calc(100% - 22px),transparent 100%)}
+.locs::-webkit-scrollbar{display:none}
+.locs.drag{cursor:grabbing}
+.locs>:first-child{margin-left:auto}.locs>:last-child{margin-right:auto}
+.loc{flex:none;display:flex;align-items:center;gap:8px;padding:10px 15px;border-radius:999px;background:var(--card);border:1px solid var(--line);
+  color:var(--fg);font-size:14.5px;font-weight:600;white-space:nowrap;
+  transition:background-color .35s,border-color .35s,color .35s,transform .45s cubic-bezier(.3,1.4,.5,1)}
+.loc svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;color:var(--mut);
+  transition:color .35s,fill .35s,transform .5s cubic-bezier(.3,1.5,.5,1)}
+.loc.on{background:rgba(48,209,88,.14);border-color:rgba(48,209,88,.55);color:var(--green)}
+.loc.on svg{color:var(--green);fill:rgba(48,209,88,.28);transform:translateY(-1px) scale(1.1)}
+.loc:active{transform:scale(.94)}
+@media (hover:hover){.loc:not(.on):hover{background:var(--hov)}}
+
+/* ---------------- Theme button (top right of Home) + theme switch animation ---------------- */
+@keyframes fade{from{opacity:0}to{opacity:1}}
+.themeb{position:absolute;z-index:12;top:calc(12px + env(safe-area-inset-top,0px));right:14px;width:44px;height:44px;border-radius:50%;
+  display:grid;place-items:center;color:var(--fg);background:rgba(var(--ov),.1);border:1px solid var(--line);overflow:hidden;
+  animation:updin .7s var(--bounce) backwards;
+  transition:transform .55s var(--bounce),opacity .45s var(--spring),background-color .4s,color .4s,border-color .4s,visibility 0s}
+.themeb.hide{opacity:0;transform:scale(.6);pointer-events:none;visibility:hidden;transition:transform .4s var(--spring),opacity .3s,visibility 0s linear .4s}
+.themeb:active{transform:scale(.88)}
+.themeb:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.themeb .ic{grid-area:1/1;width:22px;height:22px;fill:currentColor;transition:transform .8s var(--bounce),opacity .45s var(--spring)}
+.themeb .sn{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+/* dark shows the moon, light shows the sun; the other one spins out */
+.themeb .sn{opacity:0;transform:rotate(-120deg) scale(.3)}
+:root[data-theme=light] .themeb .mn{opacity:0;transform:rotate(120deg) scale(.3)}
+:root[data-theme=light] .themeb .sn{opacity:1;transform:none}
+.app.t0 .upd{right:66px}
+.upd{transition:right .55s var(--spring),transform .5s var(--bounce),background-color .3s}
+@media(hover:hover) and (pointer:fine){.themeb:hover:not(:active):not(.hide){transform:scale(1.08);background:rgba(var(--ov),.16)}}
+
+/* circular reveal from the button (View Transitions) */
+::view-transition-old(root),::view-transition-new(root){animation:none;mix-blend-mode:normal}
+::view-transition-old(root){z-index:1}
+::view-transition-new(root){z-index:2;animation:vtreveal .8s var(--spring) both}
+@keyframes vtreveal{from{clip-path:circle(0px at var(--tx,100%) var(--ty,0))}to{clip-path:circle(160vmax at var(--tx,100%) var(--ty,0))}}
+/* fallback: everything cross-fades its colours */
+:root.tt *,:root.tt *::before,:root.tt *::after{transition-property:background-color,color,border-color,fill,stroke,box-shadow,opacity!important;transition-duration:.7s!important;transition-timing-function:ease!important}
+
+/* ---------------- iOS-style touch feedback ---------------- */
+button{transition:transform .5s var(--bounce),background-color .3s,opacity .3s}
+.li:active,.gopt:active,.pr:active,.arow.ok:active{transform:scale(.985)}
+.chip,.chip2,.pill,.arow{transition:transform .5s var(--bounce),background-color .35s,border-color .35s,color .35s}
+.accb{transform-origin:top center;animation:accin .55s var(--spring) both}
+@keyframes accin{from{opacity:0;transform:translateY(-10px) scaleY(.94)}to{opacity:1;transform:none}}
+.arow,.alist .arow{animation:rise .7s var(--spring) backwards}
+.stats .chip{animation:rise .8s var(--spring) backwards}
+.stats .chip:nth-child(2){animation-delay:.08s}.stats .chip:nth-child(3){animation-delay:.16s}
+.tabs button.on .ic{animation:tabpop .6s var(--bounce)}
+@keyframes tabpop{from{transform:scale(.8)}to{transform:none}}

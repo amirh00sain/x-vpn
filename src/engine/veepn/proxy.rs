@@ -154,7 +154,7 @@ pub async fn rank(eps: Vec<Endpoint>) -> Vec<(Endpoint, Duration)> {
                 if let Ok(d) = r {
                     ok.push((ep, d));
                     if cut == hard {
-                        cut = (tokio::time::Instant::now() + Duration::from_millis(900)).min(hard);
+                        cut = (tokio::time::Instant::now() + Duration::from_millis(2500)).min(hard);
                     }
                 }
             }
@@ -209,6 +209,16 @@ impl Pool {
             }
         }
         out
+    }
+
+    /// Makes the fastest server of `region` the current one and drops the warm connections to the old one.
+    pub fn select_region(self: &Arc<Self>, region: &str) {
+        let Some(i) = self.snapshot().iter().position(|e| e.region == region) else { return };
+        self.cur.store(i, Ordering::Relaxed);
+        if let Ok(mut g) = self.idle.lock() {
+            g.clear();
+        }
+        self.refill();
     }
 
     /// New username / password for the servers we already use (matched by name; addresses stay as they are,

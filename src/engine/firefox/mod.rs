@@ -113,7 +113,7 @@ fn load_account(store_root: &Path) -> (Account, bool) {
     }
     let v: Value = serde_json::from_str(DEFAULT_ACCOUNT_JSON).expect("assets/firefox_default.json is valid JSON");
     let a = Account {
-        email: "default".to_string(),
+        email: v["email"].as_str().unwrap_or("default").to_string(),
         access_token: v["access_token"].as_str().unwrap_or_default().to_string(),
         refresh_token: v["refresh_token"].as_str().unwrap_or_default().to_string(),
         obtained: std::time::UNIX_EPOCH + Duration::from_secs(v["obtained"].as_u64().unwrap_or(0)),
@@ -282,7 +282,7 @@ async fn rank(eps: Vec<Endpoint>, pass: &str) -> Vec<(Endpoint, Duration)> {
                 if let Ok(d) = r {
                     ok.push((ep, d));
                     if cut == hard {
-                        cut = (tokio::time::Instant::now() + Duration::from_millis(900)).min(hard);
+                        cut = (tokio::time::Instant::now() + Duration::from_millis(2500)).min(hard);
                     }
                 }
             }
@@ -314,6 +314,23 @@ impl Pool {
 
     fn current(&self) -> &Endpoint {
         &self.eps[self.cur.load(Ordering::Relaxed) % self.eps.len()]
+    }
+
+    /// One entry per city (`nl/ams`), fastest first.
+    fn labels(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for e in &self.eps {
+            if !out.contains(&e.label) {
+                out.push(e.label.clone());
+            }
+        }
+        out
+    }
+
+    fn select_label(&self, label: &str) {
+        if let Some(i) = self.eps.iter().position(|e| e.label == label) {
+            self.cur.store(i, Ordering::Relaxed);
+        }
     }
 
     fn ips_hint(&self) -> Vec<String> {
@@ -522,6 +539,7 @@ pub struct Instance {
 async fn resolve_bypass_cidrs(server_hosts: &[String]) -> Vec<String> {
     let mut hosts: Vec<String> = server_hosts.to_vec();
     hosts.push(fxa::FXA_HOST.to_string());
+    hosts.push(fxa::OAUTH_HOST.to_string());
     hosts.push("vpn.mozilla.org".to_string());
     hosts.push("firefox.settings.services.mozilla.com".to_string());
     let mut out: Vec<String> = Vec::new();
@@ -610,6 +628,18 @@ impl Instance {
 
     pub fn label(&self) -> String {
         format!("Firefox · {} · {} ms", self.pool.current().label, self.best.as_millis())
+    }
+
+    pub fn locations(&self) -> Vec<super::Loc> {
+        self.pool.labels().into_iter().map(|l| super::Loc { name: super::place_name(&l), id: l }).collect()
+    }
+
+    pub fn current_location(&self) -> String {
+        self.pool.current().label.clone()
+    }
+
+    pub fn select_location(&self, id: &str) {
+        self.pool.select_label(id);
     }
 
     /// Everything the app must reach outside a TUN tunnel, resolved once at launch.

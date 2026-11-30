@@ -168,6 +168,19 @@ impl Instance {
 
     /// Everything the app must reach *outside* a TUN tunnel: every Opera server (fail-over may pick any of
     /// them) and the API (credential renewal), as `ip/32` / `ip/128`.
+    /// The regions (Europe / Americas / Asia) that have a working server, fastest first.
+    pub fn locations(&self) -> Vec<super::Loc> {
+        self.pool.regions().into_iter().map(|r| super::Loc { name: super::country_name(&r), id: r }).collect()
+    }
+
+    pub fn current_location(&self) -> String {
+        self.pool.current().cc.clone()
+    }
+
+    pub fn select_location(&self, id: &str) {
+        self.pool.select_cc(id);
+    }
+
     pub fn bypass_cidrs(&self) -> Vec<String> {
         let mut v: Vec<IpAddr> = self.pool.ips();
         v.push(self.api);

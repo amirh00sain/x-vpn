@@ -144,7 +144,7 @@ pub async fn rank(eps: Vec<Endpoint>, user: &str, pass: &str) -> Vec<(Endpoint, 
                 if let Ok(d) = r {
                     ok.push((ep, d));
                     if cut == hard {
-                        cut = (tokio::time::Instant::now() + Duration::from_millis(700)).min(hard);
+                        cut = (tokio::time::Instant::now() + Duration::from_millis(2000)).min(hard);
                     }
                 }
             }
@@ -183,6 +183,26 @@ impl Pool {
 
     pub fn current(&self) -> &Endpoint {
         &self.eps[self.cur.load(Ordering::Relaxed) % self.eps.len()]
+    }
+
+    pub fn regions(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for e in &self.eps {
+            if !out.contains(&e.cc) {
+                out.push(e.cc.clone());
+            }
+        }
+        out
+    }
+
+    /// Makes the fastest server of region `cc` the current one and drops the warm connections to the old one.
+    pub fn select_cc(self: &Arc<Self>, cc: &str) {
+        let Some(i) = self.eps.iter().position(|e| e.cc == cc) else { return };
+        self.cur.store(i, Ordering::Relaxed);
+        if let Ok(mut g) = self.idle.lock() {
+            g.clear();
+        }
+        self.refill();
     }
 
     pub fn ips(&self) -> Vec<IpAddr> {

@@ -129,6 +129,20 @@ impl Instance {
         }
     }
 
+    /// Every location that has a working server, fastest first.
+    pub fn locations(&self) -> Vec<super::Loc> {
+        self.pool.regions().into_iter().map(|r| super::Loc { name: super::place_name(&r), id: r }).collect()
+    }
+
+    pub fn current_location(&self) -> String {
+        self.pool.current().map(|e| e.region).unwrap_or_default()
+    }
+
+    /// New connections go to the fastest server of `id` (the fail-over list stays as it is).
+    pub fn select_location(&self, id: &str) {
+        self.pool.select_region(id);
+    }
+
     /// Every server (fail-over may pick any of them) as `ip/32` / `ip/128`: they must stay outside a TUN tunnel.
     pub fn bypass_cidrs(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
