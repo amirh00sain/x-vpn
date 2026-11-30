@@ -87,9 +87,9 @@ const PER_METHOD: Duration = Duration::from_secs(60);
 
 async fn one(kind: Kind, prefs: Prefs) {
     if kind == Kind::Tor {
-        // wait for Opera / VeePN (they may be using their own Tor)
+        // wait for Opera / VeePN / Firefox (they may be using their own Tor)
         let t = Instant::now();
-        while !settled(&[Kind::Opera, Kind::Veepn]) && t.elapsed() < Duration::from_secs(150) {
+        while !settled(&[Kind::Opera, Kind::Veepn, Kind::Firefox]) && t.elapsed() < Duration::from_secs(150) {
             sleep(Duration::from_millis(300)).await;
         }
     }
@@ -119,7 +119,7 @@ async fn one(kind: Kind, prefs: Prefs) {
 /// Starts every method, then waits for the user's choice; returns the chosen engine (all others are stopped).
 pub(super) async fn run(prefs: Prefs, say: Say<'_>) -> Result<Launched, String> {
     stop_all().await;
-    let kinds = [Kind::Aether, Kind::Psiphon, Kind::Opera, Kind::Veepn, Kind::Tor];
+    let kinds = [Kind::Aether, Kind::Psiphon, Kind::Opera, Kind::Veepn, Kind::Firefox, Kind::Tor];
     for k in kinds {
         set_state(k, State::Testing("Starting…".into()));
     }

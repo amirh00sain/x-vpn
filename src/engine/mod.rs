@@ -17,6 +17,7 @@ mod bridges;
 mod bundle;
 mod meter;
 mod opera;
+mod firefox;
 mod ptprobe;
 mod remote;
 mod session;
@@ -123,6 +124,7 @@ pub fn live_kind() -> Option<Kind> {
         2 => Some(Kind::Veepn),
         3 => Some(Kind::Aether),
         4 => Some(Kind::Psiphon),
+        6 => Some(Kind::Firefox),
         _ => None,
     }
 }
@@ -153,12 +155,14 @@ pub enum Kind {
     Aether,
     /// Psiphon, driven by Aether (`--psiphon-only`).
     Psiphon,
+    /// Mozilla's free built-in VPN (a Firefox Account's 50 GB/month), over Fastly's CONNECT proxies.
+    Firefox,
     /// Tries every method, shows the ones that connected with ping and speed, the user picks.
     Auto,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [Kind::Tor, Kind::Opera, Kind::Veepn, Kind::Aether, Kind::Psiphon, Kind::Auto];
+    pub const ALL: [Kind; 7] = [Kind::Tor, Kind::Opera, Kind::Veepn, Kind::Aether, Kind::Psiphon, Kind::Firefox, Kind::Auto];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -167,6 +171,7 @@ impl Kind {
             Kind::Veepn => "VeePN",
             Kind::Aether => "Aether",
             Kind::Psiphon => "Psiphon",
+            Kind::Firefox => "Firefox",
             Kind::Auto => "Auto",
         }
     }
@@ -178,6 +183,7 @@ impl Kind {
             Kind::Veepn => "VeePN's free network: fully automatic, picks the fastest location",
             Kind::Aether => "WARP: WireGuard or MASQUE, chosen for your network",
             Kind::Psiphon => "Psiphon's network: connects to its locations, domain fronting",
+            Kind::Firefox => "Mozilla's free VPN: a Firefox Account, auto-picks the fastest server",
             Kind::Auto => "Tests every method, you pick by ping and speed",
         }
     }
@@ -189,6 +195,7 @@ impl Kind {
             Kind::Veepn => 2,
             Kind::Aether => 3,
             Kind::Psiphon => 4,
+            Kind::Firefox => 6,
             Kind::Auto => 5,
         }
     }
@@ -200,6 +207,7 @@ impl Kind {
             "3" => Kind::Aether,
             "4" => Kind::Psiphon,
             "5" => Kind::Auto,
+            "6" => Kind::Firefox,
             _ => Kind::Tor,
         }
     }
@@ -278,6 +286,7 @@ pub(crate) enum Active {
     Veepn(veepn::Instance),
     Aether(aether::Instance),
     Psiphon(aether::Instance),
+    Firefox(firefox::Instance),
 }
 
 impl Active {
@@ -288,6 +297,7 @@ impl Active {
             Active::Veepn(_) => "The VeePN engine",
             Active::Aether(_) => "Aether",
             Active::Psiphon(_) => "Psiphon",
+            Active::Firefox(_) => "The Firefox engine",
         }
     }
 
@@ -297,6 +307,7 @@ impl Active {
             Active::Opera(i) => i.alive(),
             Active::Veepn(i) => i.alive(),
             Active::Aether(i) | Active::Psiphon(i) => i.alive(),
+            Active::Firefox(i) => i.alive(),
         }
     }
 
@@ -313,6 +324,7 @@ impl Active {
             Active::Opera(i) => i.stop().await,
             Active::Veepn(i) => i.stop().await,
             Active::Aether(i) | Active::Psiphon(i) => i.stop().await,
+            Active::Firefox(i) => i.stop().await,
         }
     }
 }
@@ -592,6 +604,44 @@ async fn start_opera(store: &store::Store, bypass_ir: bool, say: Say<'_>) -> Res
     Ok((inst, true))
 }
 
+/// Starts the Firefox engine (Mozilla's free built-in VPN). Mozilla's Remote Settings (server list),
+/// Firefox Accounts, and Guardian are tried directly first. If any of those is blocked, Tor is started
+/// just long enough to fetch them, then the app connects to the (fastest) Mozilla server directly —
+/// the data path never goes through Tor, only this one-time discovery.
+async fn start_firefox(store: &store::Store, bypass_ir: bool, say: Say<'_>) -> Result<(firefox::Instance, bool), String> {
+    say("Preparing Firefox…".into());
+    let (prepared, via_tor) = match firefox::prepare(store.root(), None, say).await {
+        Ok(p) => (p, false),
+        Err(first) => {
+            say(format!("Can't reach Mozilla's servers directly ({first}) — try with Tor…"));
+            tokio::time::sleep(std::time::Duration::from_millis(1800)).await; // long enough to read
+            let via = |s: String| say(format!("Firefox via Tor · {s}"));
+            let (paths, bundle_dir) = tor_paths(store).await.map_err(|e| format!("{first}. Tor isn't available either ({e})"))?;
+            let (inst, _bridge) = session::bootstrap(&paths, store, bundle_dir.as_deref(), false, &via)
+                .await
+                .map_err(|e| format!("{first}. Tor couldn't connect either ({e})"))?;
+            via("Tor is up, asking Mozilla for the server list…".into());
+            let res = firefox::prepare(store.root(), Some(inst.socks_port), &via).await;
+            inst.stop_graceful().await; // Tor's only job was discovery: it is shut down here
+            match res {
+                Ok(p) => (p, true),
+                Err(e) => return Err(format!("Mozilla's servers couldn't be reached even through Tor ({e})")),
+            }
+        }
+    };
+    if via_tor {
+        say("Got Mozilla's servers through Tor. Tor is off, connecting to Firefox's servers…".into());
+    }
+    let inst = firefox::Instance::launch(store.root().to_path_buf(), prepared, bypass_ir, say).await.map_err(|e| {
+        if via_tor {
+            format!("{e} (the servers were found through Tor, but they can't be reached directly)")
+        } else {
+            e
+        }
+    })?;
+    Ok((inst, via_tor))
+}
+
 /// Starts the VeePN engine, fully automatic: the API, the guest login and the location are all chosen from what
 /// the network allows. If VeePN's API can't be reached directly (blocked domains, poisoned DNS) Tor is started
 /// just long enough to fetch the server lists, then VeePN connects to the (fastest) servers directly.
@@ -664,6 +714,33 @@ fn aether_after_connect() {
     if let Some(p) = socks() {
         aether_prepare(Some(p));
     }
+}
+
+/// The account's own Firefox Account email, if they signed in (Settings -> Firefox); `None` while the
+/// app's built-in default account is in use.
+pub fn firefox_signed_in_email() -> Option<String> {
+    firefox::signed_in_email(store::Store::open().root())
+}
+
+pub use firefox::LoginStep as FirefoxLoginStep;
+
+/// Step 1 of Settings -> Firefox -> sign in: email + password. `NeedCode` means FxA emailed a
+/// confirmation code; call `firefox_verify_code` with it next. Does not fall back to Tor (see
+/// `firefox::start_login`'s doc comment).
+pub async fn firefox_login(email: String, password: String) -> Result<FirefoxLoginStep, String> {
+    rt().spawn(async move { firefox::start_login(store::Store::open().root(), &email, &password).await })
+        .await
+        .map_err(|e| format!("Internal error: {e}"))?
+}
+
+/// Step 2: the code FxA emailed. On success this account is used instead of the app's default from now on.
+pub async fn firefox_verify_code(code: String) -> Result<(), String> {
+    rt().spawn(async move { firefox::verify_code(store::Store::open().root(), &code).await }).await.map_err(|e| format!("Internal error: {e}"))?
+}
+
+/// Forgets the account signed in here; the app's built-in default account is used again.
+pub fn firefox_sign_out() {
+    firefox::sign_out(store::Store::open().root());
 }
 
 pub fn psiphon_front() -> PsiphonFront {
@@ -819,6 +896,20 @@ async fn launch_engine(kind: Kind, prefs: Prefs, store: &store::Store, say: Say<
             let note = format!("{} · check {} ms{}", inst.label(), ms.as_millis(), if via_tor { " · servers found via Tor" } else { "" });
             Ok(Launched { kind, active: Active::Veepn(inst), port, note, check: Check::Generic, bridge: None })
         }
+        Kind::Firefox => {
+            let (inst, via_tor) = start_firefox(store, prefs.bypass_ir && !prefs.tun, say).await?;
+            let port = inst.socks_port;
+            say("Checking the connection…".into());
+            let ms = match firefox::verify(port).await {
+                Ok(d) => d,
+                Err(e) => {
+                    inst.stop().await;
+                    return Err(e);
+                }
+            };
+            let note = format!("{} · check {} ms{}", inst.label(), ms.as_millis(), if via_tor { " · servers found via Tor" } else { "" });
+            Ok(Launched { kind, active: Active::Firefox(inst), port, note, check: Check::Generic, bridge: None })
+        }
         Kind::Aether => {
             // already verified: the engine only counts as up once an HTTP request went through it
             let inst = aether::Instance::start(store, prefs.scanner, say).await?;
@@ -852,6 +943,8 @@ mod imp {
             ["Discovering servers…", "Testing 9 servers…", "Fastest: eu5.sec-tunnel.com"]
         } else if p.kind == Kind::Veepn {
             ["Listing the locations…", "Testing 56 servers in all locations…", "Fastest location: NL (48 ms)"]
+        } else if p.kind == Kind::Firefox {
+            ["Signing in to the Firefox account…", "Testing Mozilla's servers…", "Fastest: nl/ams (52 ms)"]
         } else {
             ["Testing bridges…", "Racing transports…", "Bootstrapping… 70%"]
         };
@@ -1037,6 +1130,7 @@ mod imp {
                 Active::Opera(i) => Ok(i.bypass_cidrs()),
                 Active::Veepn(i) => Ok(i.bypass_cidrs()),
                 Active::Aether(i) | Active::Psiphon(i) => Ok(i.bypass_cidrs()),
+                Active::Firefox(i) => Ok(i.bypass_cidrs()),
             };
             match r {
                 Ok(b) => b,

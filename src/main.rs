@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod engine;
 mod platform;
 
-use engine::{AScan, AutoRow, AutoState, Kind, Prefs, Reg, Release, ScanBest, Status};
+use engine::{AScan, AutoRow, AutoState, FirefoxLoginStep, Kind, Prefs, Reg, Release, ScanBest, Status};
 
 // The stylesheet is compiled into the executable. `asset!()` would put it in an `assets/` folder next to the
 // exe, and the portable exe / AppImage copy only the binary, which left the app completely unstyled.
@@ -724,6 +724,7 @@ fn SettingsTab() -> Element {
                     }
                 }
                 if p.kind == Kind::Psiphon { PsiphonBox {} }
+                if p.kind == Kind::Firefox { FirefoxBox {} }
                 div { class: "grp rise", style: "--d:2",
                     Row { title: "Bypass .ir sites", sub: "Iranian websites connect directly (system proxy mode only)", on: p.bypass_ir,
                         onclick: move |_| { let mut n = prefs(); n.bypass_ir = !n.bypass_ir; prefs.set(n); save(n); } }
@@ -841,6 +842,107 @@ fn pill(ok: bool, busy: bool) -> &'static str {
         (true, _) => "pill ok",
         (false, true) => "pill bad busy",
         (false, false) => "pill bad",
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum FirefoxStage {
+    Idle,
+    NeedCode,
+    Busy,
+}
+
+/// Settings -> Firefox accordion (closed by default): sign in with a Firefox Account, or leave it signed
+/// out to keep using the app's built-in default account. Signing in here switches to that account for
+/// every future connect, until "Sign out" is tapped.
+#[component]
+fn FirefoxBox() -> Element {
+    let mut open = use_signal(|| false);
+    let mut signed_in = use_signal(engine::firefox_signed_in_email);
+    let mut stage = use_signal(|| FirefoxStage::Idle);
+    let mut email = use_signal(String::new);
+    let mut password = use_signal(String::new);
+    let mut code = use_signal(String::new);
+    let mut err = use_signal(String::new);
+
+    let sub = match signed_in() {
+        Some(e) => format!("Signed in as {e}"),
+        None => "Using the app's default account — sign in to use your own".to_string(),
+    };
+
+    rsx! {
+        div { class: if open() { "grp acc open rise" } else { "grp acc rise" }, style: "--d:2",
+            button { class: "li", onclick: move |_| { let v = open(); open.set(!v); },
+                div { class: "t", b { "Firefox" } small { "{sub}" } }
+                div { class: "val", svg { class: "chev", view_box: "0 0 24 24", path { d: "M6 9l6 6 6-6" } } }
+            }
+            if open() {
+                div { class: "accb",
+                    match (signed_in(), stage()) {
+                        (Some(e), _) => rsx! {
+                            small { "Connecting with Firefox uses {e}'s account instead of the default one." }
+                            button { class: "add", onclick: move |_| {
+                                engine::firefox_sign_out();
+                                signed_in.set(None);
+                                stage.set(FirefoxStage::Idle);
+                            }, "Sign out, use the default account" }
+                        },
+                        (None, FirefoxStage::NeedCode) => rsx! {
+                            small { "Enter the code Firefox emailed to {email}." }
+                            div { class: "addrow",
+                                input { r#type: "text", placeholder: "Confirmation code", value: "{code}",
+                                    oninput: move |e| code.set(e.value()) }
+                                button { class: "add", disabled: stage() == FirefoxStage::Busy, onclick: move |_| {
+                                    let c = code();
+                                    stage.set(FirefoxStage::Busy);
+                                    spawn(async move {
+                                        match engine::firefox_verify_code(c).await {
+                                            Ok(()) => {
+                                                signed_in.set(engine::firefox_signed_in_email());
+                                                stage.set(FirefoxStage::Idle);
+                                                err.set(String::new());
+                                            }
+                                            Err(e) => { err.set(e); stage.set(FirefoxStage::NeedCode); }
+                                        }
+                                    });
+                                }, "Verify" }
+                            }
+                        },
+                        (None, _) => rsx! {
+                            div { class: "addrow",
+                                input { r#type: "text", placeholder: "Firefox Account email", value: "{email}",
+                                    oninput: move |e| email.set(e.value()) }
+                            }
+                            div { class: "addrow",
+                                input { r#type: "password", placeholder: "Password", value: "{password}",
+                                    oninput: move |e| password.set(e.value()) }
+                                button { class: "add", disabled: stage() == FirefoxStage::Busy, onclick: move |_| {
+                                    let (em, pw) = (email(), password());
+                                    if em.trim().is_empty() || pw.is_empty() { err.set("Enter an email and password".into()); return; }
+                                    stage.set(FirefoxStage::Busy);
+                                    spawn(async move {
+                                        match engine::firefox_login(em, pw).await {
+                                            Ok(FirefoxLoginStep::NeedCode) => { err.set(String::new()); stage.set(FirefoxStage::NeedCode); }
+                                            Ok(FirefoxLoginStep::Done) => {
+                                                signed_in.set(engine::firefox_signed_in_email());
+                                                stage.set(FirefoxStage::Idle);
+                                                err.set(String::new());
+                                            }
+                                            Err(e) => { err.set(e); stage.set(FirefoxStage::Idle); }
+                                        }
+                                    });
+                                }, "Sign in" }
+                            }
+                            a { href: "https://accounts.firefox.com/signup",
+                                onclick: move |e| { e.prevent_default(); platform::open_url("https://accounts.firefox.com/signup"); },
+                                small { "Don't have a Firefox Account? Create one" }
+                            }
+                        },
+                    }
+                    if !err().is_empty() { small { class: "nwarn", style: "color:var(--red)", "{err}" } }
+                }
+            }
+        }
     }
 }
 
