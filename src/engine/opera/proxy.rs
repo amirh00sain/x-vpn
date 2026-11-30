@@ -6,7 +6,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
     },
     time::{Duration, Instant},
 };
@@ -48,9 +48,18 @@ impl DialErr {
 }
 
 /// TLS to the proxy, send `CONNECT host:port`, return the stream plus any bytes that followed the headers.
-async fn connect_via(ep: &Endpoint, auth: &str, host: &str, port: u16) -> Result<(TlsStream<TcpStream>, Vec<u8>), DialErr> {
+async fn open_tls(ep: &Endpoint) -> Result<TlsStream<TcpStream>, DialErr> {
     let name = rustls::pki_types::ServerName::try_from(ep.name.clone()).map_err(|e| DialErr::Server(e.to_string()))?;
-    let mut s = tls::connect(ep.addr, tls::proxy_config(), name, 10).await.map_err(DialErr::Server)?;
+    tls::connect(ep.addr, tls::proxy_config(), name, 10).await.map_err(DialErr::Server)
+}
+
+async fn connect_via(ep: &Endpoint, auth: &str, host: &str, port: u16) -> Result<(TlsStream<TcpStream>, Vec<u8>), DialErr> {
+    let s = open_tls(ep).await?;
+    connect_on(s, auth, host, port).await
+}
+
+/// `CONNECT` over a TLS stream to the proxy that is already open (fresh, or kept warm in the pool).
+async fn connect_on(mut s: TlsStream<TcpStream>, auth: &str, host: &str, port: u16) -> Result<(TlsStream<TcpStream>, Vec<u8>), DialErr> {
     let target = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
     let req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: {auth}\r\n\r\n");
     let ioe = |e: std::io::Error| DialErr::Server(e.to_string());
@@ -151,11 +160,19 @@ pub struct Pool {
     eps: Vec<Endpoint>,
     cur: AtomicUsize,
     auth: RwLock<String>,
+    /// TLS connections to the current server that are already open and wait for a `CONNECT`: a new stream then
+    /// costs one round trip instead of TCP + TLS + CONNECT (3-4 round trips to a far server, per stream).
+    idle: Mutex<Vec<(usize, Instant, TlsStream<TcpStream>)>>,
+    pending: AtomicUsize,
 }
+
+/// How many warm connections are kept, and how long one may wait before the server probably dropped it.
+const IDLE_TARGET: usize = 6;
+const IDLE_MAX_AGE: Duration = Duration::from_secs(20);
 
 impl Pool {
     pub fn new(eps: Vec<Endpoint>, user: &str, pass: &str) -> Self {
-        Self { eps, cur: AtomicUsize::new(0), auth: RwLock::new(basic(user, pass)) }
+        Self { eps, cur: AtomicUsize::new(0), auth: RwLock::new(basic(user, pass)), idle: Mutex::new(Vec::new()), pending: AtomicUsize::new(0) }
     }
 
     pub fn set_creds(&self, user: &str, pass: &str) {
@@ -172,10 +189,46 @@ impl Pool {
         self.eps.iter().map(|e| e.addr.ip()).collect()
     }
 
-    pub async fn dial(&self, host: &str, port: u16) -> Result<(TlsStream<TcpStream>, Vec<u8>), String> {
+    fn take_idle(&self, i: usize) -> Option<TlsStream<TcpStream>> {
+        let mut g = self.idle.lock().ok()?;
+        g.retain(|(j, t, _)| *j == i && t.elapsed() < IDLE_MAX_AGE);
+        g.pop().map(|(_, _, s)| s)
+    }
+
+    /// Opens warm TLS connections to the current server in the background, up to `IDLE_TARGET`.
+    pub fn refill(self: &Arc<Self>) {
+        let i = self.cur.load(Ordering::Relaxed) % self.eps.len();
+        let have = self.idle.lock().map(|g| g.len()).unwrap_or(IDLE_TARGET);
+        let pend = self.pending.load(Ordering::Relaxed);
+        for _ in (have + pend)..IDLE_TARGET {
+            self.pending.fetch_add(1, Ordering::Relaxed);
+            let p = self.clone();
+            tokio::spawn(async move {
+                if let Ok(s) = open_tls(&p.eps[i]).await {
+                    if let Ok(mut g) = p.idle.lock() {
+                        g.push((i, Instant::now(), s));
+                    }
+                }
+                p.pending.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
+    }
+
+    pub async fn dial(self: &Arc<Self>, host: &str, port: u16) -> Result<(TlsStream<TcpStream>, Vec<u8>), String> {
         let auth = self.auth.read().map(|a| a.clone()).unwrap_or_default();
         let start = self.cur.load(Ordering::Relaxed);
         let mut last = String::from("no servers");
+        // A warm connection to the current server first; a dead one (closed while idle) just falls through.
+        if let Some(s) = self.take_idle(start % self.eps.len()) {
+            self.refill();
+            match connect_on(s, &auth, host, port).await {
+                Ok(r) => return Ok(r),
+                Err(DialErr::Target(m)) => return Err(m),
+                Err(DialErr::Server(m)) => last = m,
+            }
+        } else {
+            self.refill();
+        }
         for k in 0..self.eps.len() {
             let i = (start + k) % self.eps.len();
             match connect_via(&self.eps[i], &auth, host, port).await {

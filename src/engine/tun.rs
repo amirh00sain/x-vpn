@@ -356,6 +356,15 @@ async fn selftest(kind: Verify, port: u16, store: &Store, say: Say<'_>) -> Resul
         }
         log_line(store, t0, &format!("page stage: {last}"));
         if last == NOT_TOR {
+            // With a DNS leak the page was looked up through the system resolver, so the answer may come from a
+            // poisoned / hijacked address and says nothing about the tunnel. Cross-check on the engine itself:
+            // if it really is Tor, keep the tunnel and only warn. Without a leak the verdict is trusted and fatal.
+            if !warn.is_empty() && kind == Verify::Tor {
+                if let Ok((_, true)) = super::socks::check(port).await {
+                    log_line(store, t0, "page stage: tunnel check said not Tor, but the engine itself is Tor (DNS leak); keeping the tunnel");
+                    return Ok(format!("{warn} · check page unverified through the tunnel"));
+                }
+            }
             return Err(fail(format!("Traffic flows, but {last}")));
         }
         sleep(Duration::from_secs(2)).await;

@@ -549,42 +549,48 @@ async fn tor_paths(_store: &store::Store) -> Result<(tor::Paths, Option<std::pat
     Ok((tor::find_paths(None)?, None))
 }
 
-/// Starts the Opera engine. If Opera's servers can't be found directly (its API is blocked or DNS is poisoned),
-/// the page says so ("try with Tor"), Tor is started, and the API / server discovery is repeated through it.
-/// As soon as the servers and credentials are in hand Tor is stopped again and Opera connects to them directly:
-/// only Opera is left running. Returns the engine and whether Tor helped.
+/// Starts the Opera engine. Opera is tried directly first: API discovery, server test AND an end-to-end check.
+/// If ANY of those fails (the API is blocked, DNS is poisoned, or - when a saved API address makes discovery
+/// succeed on later runs - the servers themselves don't carry traffic), the page says so ("try with Tor"),
+/// Tor is started, and the API / server discovery is repeated through it. This happens on every failed
+/// attempt, not only the first one. As soon as the servers and credentials are in hand Tor is stopped again
+/// and Opera connects to them directly: only Opera is left running. Returns the engine and whether Tor helped.
 async fn start_opera(store: &store::Store, bypass_ir: bool, say: Say<'_>) -> Result<(opera::Instance, bool), String> {
     say("Preparing Opera…".into());
-    let (prepared, via_tor) = match opera::prepare(store.root(), None, say).await {
-        Ok(p) => (p, false),
-        Err(first) => {
-            say(format!("Can't get Opera's servers ({first}) — try with Tor…"));
-            tokio::time::sleep(std::time::Duration::from_millis(1800)).await; // long enough to read
-            let via = |s: String| say(format!("Opera via Tor · {s}"));
-            let (paths, bundle_dir) = tor_paths(store).await.map_err(|e| format!("{first}. Tor isn't available either ({e})"))?;
-            let (inst, _bridge) = session::bootstrap(&paths, store, bundle_dir.as_deref(), false, &via)
-                .await
-                .map_err(|e| format!("{first}. Tor couldn't connect either ({e})"))?;
-            via("Tor is up, asking Opera for its servers…".into());
-            let res = opera::prepare(store.root(), Some(inst.socks_port), &via).await;
-            inst.stop_graceful().await; // Tor's only job was to fetch the server list: it is shut down here
-            match res {
-                Ok(p) => (p, true),
-                Err(e) => return Err(format!("Opera's servers couldn't be fetched even through Tor ({e})")),
+    let direct: Result<opera::Instance, String> = async {
+        let p = opera::prepare(store.root(), None, say).await?;
+        let inst = opera::Instance::launch(p, bypass_ir, say).await?;
+        say("Checking the connection…".into());
+        match opera::verify(inst.socks_port).await {
+            Ok(_) => Ok(inst),
+            Err(e) => {
+                inst.stop().await;
+                Err(e)
             }
         }
-    };
-    if via_tor {
-        say("Got Opera's servers through Tor. Tor is off, connecting to Opera…".into());
     }
-    let inst = opera::Instance::launch(prepared, bypass_ir, say).await.map_err(|e| {
-        if via_tor {
-            format!("{e} (the servers were found through Tor, but they can't be reached directly)")
-        } else {
-            e
-        }
-    })?;
-    Ok((inst, via_tor))
+    .await;
+    let first = match direct {
+        Ok(inst) => return Ok((inst, false)),
+        Err(e) => e,
+    };
+
+    say(format!("Can't connect to Opera directly ({first}) — try with Tor…"));
+    tokio::time::sleep(std::time::Duration::from_millis(1800)).await; // long enough to read
+    let via = |s: String| say(format!("Opera via Tor · {s}"));
+    let (paths, bundle_dir) = tor_paths(store).await.map_err(|e| format!("{first}. Tor isn't available either ({e})"))?;
+    let (inst, _bridge) = session::bootstrap(&paths, store, bundle_dir.as_deref(), false, &via)
+        .await
+        .map_err(|e| format!("{first}. Tor couldn't connect either ({e})"))?;
+    via("Tor is up, asking Opera for its servers…".into());
+    let res = opera::prepare(store.root(), Some(inst.socks_port), &via).await;
+    inst.stop_graceful().await; // Tor's only job was to fetch the server list: it is shut down here
+    let prepared = res.map_err(|e| format!("Opera's servers couldn't be fetched even through Tor ({e})"))?;
+    say("Got Opera's servers through Tor. Tor is off, connecting to Opera…".into());
+    let inst = opera::Instance::launch(prepared, bypass_ir, say)
+        .await
+        .map_err(|e| format!("{e} (the servers were found through Tor, but they can't be reached directly)"))?;
+    Ok((inst, true))
 }
 
 /// Starts the VeePN engine, fully automatic: the API, the guest login and the location are all chosen from what

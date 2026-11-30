@@ -143,6 +143,7 @@ impl Instance {
         };
         say(format!("Fastest: {} ({} ms)", first.name, best.as_millis()));
         let pool = Arc::new(proxy::Pool::new(ranked.into_iter().map(|(e, _)| e).collect(), &user, &pass));
+        pool.refill(); // warm TLS connections, so the first pages don't each pay the full handshake
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| format!("Can't open the local proxy port ({e})"))?;
         let socks_port = listener.local_addr().map_err(|e| e.to_string())?.port();

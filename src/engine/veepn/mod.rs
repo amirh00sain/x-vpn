@@ -102,6 +102,7 @@ impl Instance {
         };
         say(format!("Fastest location: {} ({} ms)", first.region.to_uppercase(), best.as_millis()));
         let pool = Arc::new(proxy::Pool::new(ranked.into_iter().map(|(e, _)| e).collect()));
+        pool.refill(); // warm TLS connections, so the first pages don't each pay the full handshake
 
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await

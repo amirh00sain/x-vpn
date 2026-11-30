@@ -8,7 +8,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        RwLock,
+        Mutex, RwLock,
     },
     time::{Duration, Instant},
 };
@@ -55,9 +55,18 @@ impl DialErr {
     }
 }
 
-async fn connect_via(ep: &Endpoint, host: &str, port: u16) -> Result<(TlsStream<TcpStream>, Vec<u8>), DialErr> {
+async fn open_tls(ep: &Endpoint) -> Result<TlsStream<TcpStream>, DialErr> {
     let name = rustls::pki_types::ServerName::try_from(ep.name.clone()).map_err(|e| DialErr::Server(e.to_string()))?;
-    let mut s = tls::connect(ep.addr, tls::std_config(), name, 10).await.map_err(DialErr::Server)?;
+    tls::connect(ep.addr, tls::std_config(), name, 10).await.map_err(DialErr::Server)
+}
+
+async fn connect_via(ep: &Endpoint, host: &str, port: u16) -> Result<(TlsStream<TcpStream>, Vec<u8>), DialErr> {
+    let s = open_tls(ep).await?;
+    connect_on(s, ep, host, port).await
+}
+
+/// `CONNECT` over a TLS stream to the proxy that is already open (fresh, or kept warm in the pool).
+async fn connect_on(mut s: TlsStream<TcpStream>, ep: &Endpoint, host: &str, port: u16) -> Result<(TlsStream<TcpStream>, Vec<u8>), DialErr> {
     let target = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
     let req = format!(
         "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: {}\r\nUser-Agent: {UA}\r\nProxy-Connection: keep-alive\r\n\r\n",
@@ -162,11 +171,17 @@ pub struct Pool {
     cur: AtomicUsize,
     /// Fired when a server refuses our credentials: the renew task fetches new ones.
     pub auth_failed: Notify,
+    /// Warm TLS connections to the current server, waiting for a `CONNECT` (one round trip instead of 3-4).
+    idle: Mutex<Vec<(usize, Instant, TlsStream<TcpStream>)>>,
+    pending: AtomicUsize,
 }
+
+const IDLE_TARGET: usize = 6;
+const IDLE_MAX_AGE: Duration = Duration::from_secs(20);
 
 impl Pool {
     pub fn new(eps: Vec<Endpoint>) -> Self {
-        Self { eps: RwLock::new(eps), cur: AtomicUsize::new(0), auth_failed: Notify::new() }
+        Self { eps: RwLock::new(eps), cur: AtomicUsize::new(0), auth_failed: Notify::new(), idle: Mutex::new(Vec::new()), pending: AtomicUsize::new(0) }
     }
 
     fn snapshot(&self) -> Vec<Endpoint> {
@@ -209,13 +224,59 @@ impl Pool {
         }
     }
 
-    pub async fn dial(&self, host: &str, port: u16) -> Result<(TlsStream<TcpStream>, Vec<u8>), String> {
+    fn take_idle(&self, i: usize) -> Option<TlsStream<TcpStream>> {
+        let mut g = self.idle.lock().ok()?;
+        g.retain(|(j, t, _)| *j == i && t.elapsed() < IDLE_MAX_AGE);
+        g.pop().map(|(_, _, s)| s)
+    }
+
+    /// Opens warm TLS connections to the current server in the background, up to `IDLE_TARGET`.
+    pub fn refill(self: &Arc<Self>) {
+        let eps = self.snapshot();
+        if eps.is_empty() {
+            return;
+        }
+        let i = self.cur.load(Ordering::Relaxed) % eps.len();
+        let have = self.idle.lock().map(|g| g.len()).unwrap_or(IDLE_TARGET);
+        let pend = self.pending.load(Ordering::Relaxed);
+        for _ in (have + pend)..IDLE_TARGET {
+            self.pending.fetch_add(1, Ordering::Relaxed);
+            let p = self.clone();
+            let ep = eps[i].clone();
+            tokio::spawn(async move {
+                if let Ok(s) = open_tls(&ep).await {
+                    if let Ok(mut g) = p.idle.lock() {
+                        g.push((i, Instant::now(), s));
+                    }
+                }
+                p.pending.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
+    }
+
+    pub async fn dial(self: &Arc<Self>, host: &str, port: u16) -> Result<(TlsStream<TcpStream>, Vec<u8>), String> {
         let eps = self.snapshot();
         if eps.is_empty() {
             return Err("no servers".into());
         }
         let start = self.cur.load(Ordering::Relaxed);
         let mut last = String::from("no servers");
+        // A warm connection to the current server first; a dead one (closed while idle) just falls through.
+        let cur_i = start % eps.len();
+        if let Some(s) = self.take_idle(cur_i) {
+            self.refill();
+            match connect_on(s, &eps[cur_i], host, port).await {
+                Ok(r) => return Ok(r),
+                Err(DialErr::Target(m)) => return Err(m),
+                Err(DialErr::Auth(m)) => {
+                    self.auth_failed.notify_one();
+                    last = m;
+                }
+                Err(DialErr::Server(m)) => last = m,
+            }
+        } else {
+            self.refill();
+        }
         for k in 0..eps.len().min(6) {
             let i = (start + k) % eps.len();
             match connect_via(&eps[i], host, port).await {
