@@ -624,7 +624,7 @@ fn ScanTab() -> Element {
     let (scan, best) = (scan_sig(), best_sig());
     let (name, what) = match i {
         0 => ("WireGuard scanner", "WireGuard endpoints"),
-        1 => ("MASQUE scanner", "MASQUE gateways (h3 and h2)"),
+        1 => ("MASQUE scanner", "MASQUE gateways"),
         _ => ("Bridge scanner", "Tor bridges"),
     };
 
@@ -706,7 +706,7 @@ fn SettingsTab() -> Element {
                 // Registration state, top centre: green = ready, red = not registered yet (pulses while it runs).
                 div { class: "regs rise",
                     span { class: pill(p_reg.masque, p_reg.busy), i {} "MASQUE" }
-                    span { class: pill(p_reg.psiphon, p_reg.busy), i {} "Psiphon" }
+                    span { class: pill(p_reg.wg, p_reg.busy), i {} "WARP" }
                 }
                 h1 { class: "rise", "Settings" }
                 // Engine type: glass drop-down. The group isn't clipped, so the menu can overlap what's below.

@@ -82,6 +82,9 @@ fn settled(kinds: &[Kind]) -> bool {
     kinds.iter().all(|k| r.iter().find(|x| x.kind == *k).map_or(true, |x| !matches!(x.state, State::Testing(_))))
 }
 
+/// How long Auto waits for one method to come up.
+const PER_METHOD: Duration = Duration::from_secs(60);
+
 async fn one(kind: Kind, prefs: Prefs) {
     if kind == Kind::Tor {
         // wait for Opera / VeePN (they may be using their own Tor)
@@ -92,7 +95,13 @@ async fn one(kind: Kind, prefs: Prefs) {
     }
     let store = Store::open();
     let say = move |s: String| set_state(kind, State::Testing(s));
-    match launch_engine(kind, prefs, &store, &say).await {
+    // One minute per method: a method that has not connected by then may never connect, and the others must not
+    // wait for it. Dropping the future kills whatever it had started (every child is `kill_on_drop`).
+    let launched = match timeout(PER_METHOD, launch_engine(kind, prefs, &store, &say)).await {
+        Ok(r) => r,
+        Err(_) => Err(format!("No connection after {} s, stopped waiting", PER_METHOD.as_secs())),
+    };
+    match launched {
         Ok(l) => {
             let (port, detail) = (l.port, l.note.clone());
             // no `.await` between launch and the pool: an abort can't leave a running engine nobody owns

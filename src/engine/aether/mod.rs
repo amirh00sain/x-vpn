@@ -79,6 +79,8 @@ fn mark_psiphon(store: &Store) {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Reg {
     pub masque: bool,
+    /// WARP over WireGuard registered (the second Settings pill).
+    pub wg: bool,
     pub psiphon: bool,
     /// A background registration is running right now.
     pub busy: bool,
@@ -86,7 +88,7 @@ pub struct Reg {
 
 pub fn status() -> Reg {
     let st = Store::open();
-    Reg { masque: has_masque(&st), psiphon: psiphon_ok(&st), busy: BUSY.load(Ordering::Relaxed) }
+    Reg { masque: has_masque(&st), wg: has_wg(&st), psiphon: psiphon_ok(&st), busy: BUSY.load(Ordering::Relaxed) }
 }
 
 fn remember(store: &Store, name: &str) {
@@ -326,9 +328,14 @@ async fn wait_ready(p: &mut Proc, limit: Duration, say: Option<Say<'_>>, what: &
         }
         if TcpStream::connect(("127.0.0.1", p.port)).await.is_ok() {
             if let Ok(Ok(d)) = timeout(Duration::from_secs(6), probe_once(p.port, hosts[i % 2])).await {
-                // a second, warm request is the ping that is shown
-                let d2 = timeout(Duration::from_secs(4), probe_once(p.port, hosts[i % 2])).await.ok().and_then(Result::ok);
-                return Ok(d2.map_or(d, |x| x.min(d)));
+                // the ping shown is the best of three requests (the first one pays for name lookup and connection setup)
+                let mut best = d;
+                for _ in 0..2 {
+                    if let Some(x) = timeout(Duration::from_secs(4), probe_once(p.port, hosts[i % 2])).await.ok().and_then(Result::ok) {
+                        best = best.min(x);
+                    }
+                }
+                return Ok(best);
             }
             i += 1;
         }
@@ -344,6 +351,8 @@ pub struct Instance {
     name: String,
     pub ping_ms: u64,
     pinned: Option<IpAddr>,
+    /// Tunnels this one runs through (Psiphon, or the first WARP of "WARP in WARP"); they live as long as it does.
+    chain: Vec<Proc>,
 }
 
 impl Instance {
@@ -364,6 +373,9 @@ impl Instance {
     pub fn bypass_cidrs(&self) -> Vec<String> {
         let mut v: Vec<IpAddr> = self.pinned.into_iter().collect();
         v.extend(self.proc.servers());
+        for c in &self.chain {
+            v.extend(c.servers());
+        }
         v.extend(API_IPS.iter().filter_map(|s| s.parse::<IpAddr>().ok()));
         let mut out: Vec<String> = Vec::new();
         for ip in v {
@@ -380,10 +392,22 @@ impl Instance {
 
     pub async fn stop(self) {
         self.proc.stop().await;
+        for c in self.chain {
+            c.stop().await;
+        }
     }
 }
 
 // ---------------------------------------------------------------- one candidate: protocol + carrier + ECH ...
+
+/// What a variant runs *through* (its `AETHER_UPSTREAM`).
+#[derive(Clone, Debug)]
+pub enum Via {
+    /// Psiphon first, then WARP inside it.
+    Psiphon,
+    /// A first WARP tunnel, then a second WARP inside it ("WARP in WARP").
+    Warp(Box<Variant>),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Proto {
@@ -415,14 +439,16 @@ pub struct Variant {
     pub sni: Option<&'static str>,
     pub fragment: bool,
     pub noize: Option<&'static str>,
+    pub via: Option<Via>,
 }
 
 impl Variant {
     fn new(name: &str, proto: Proto, h2: bool, peer: Option<String>) -> Variant {
-        Variant { name: name.to_string(), proto, h2, peer, ech: None, sni: None, fragment: false, noize: None }
+        Variant { name: name.to_string(), proto, h2, peer, ech: None, sni: None, fragment: false, noize: None, via: None }
     }
 
-    fn env(&self, store: &Store, port: u16) -> Env {
+    /// `upstream` = SOCKS5 port of the parent tunnel when this variant is chained.
+    fn env(&self, store: &Store, port: u16, upstream: Option<u16>) -> Env {
         let mut v = vec![
             e("AETHER_CONFIG", base_config(store)),
             e("AETHER_SOCKS", format!("127.0.0.1:{port}")),
@@ -462,6 +488,9 @@ impl Variant {
         if let Some(n) = self.noize {
             v.push(e("AETHER_NOIZE", n));
         }
+        if let Some(p) = upstream {
+            v.push(e("AETHER_UPSTREAM", format!("socks5://127.0.0.1:{p}")));
+        }
         v
     }
 }
@@ -470,68 +499,139 @@ fn par() -> usize {
     if cfg!(target_os = "android") { 3 } else { 4 }
 }
 
-/// What to try, in stages. Stage 1 is the plain setups (the one that won last time first); later stages are what
-/// a harder network needs: fragmenting, another SNI, ECH with every resolver of `ECH_LIST`, ECH over h3, a
-/// stronger obfuscation profile. Saved Scan-tab endpoints are pinned when the scanner is on.
-fn plan(store: &Store, scanner: bool, masque: bool, wg: bool) -> Vec<Vec<Variant>> {
+/// The plan: stages that run one after another, plus how many of the first ones are *direct* (plain WireGuard /
+/// MASQUE, nothing tuned). Those come first and the connect ends at the first one that carries traffic. Only when
+/// none does, the tuning stages follow: h2 with fragmenting / other SNI / ECH (every resolver of `ECH_LIST`),
+/// h3 with ECH, obfuscated WireGuard, WARP in WARP, and WARP through Psiphon. Saved Scan-tab endpoints are pinned
+/// when the scanner is on (and the same setups are tried again unpinned before anything gets tuned).
+fn plan(store: &Store, scanner: bool, masque: bool, wg: bool) -> (Vec<Vec<Variant>>, usize) {
     let saved = if scanner { scan::load(store) } else { scan::Saved::default() };
     let first = |l: &[scan::Found]| l.first().map(|f| f.addr.clone());
-    let mut s1: Vec<Variant> = Vec::new();
-    if wg {
-        s1.push(Variant::new("WireGuard", Proto::Wg, false, first(&saved.wg)));
-    }
-    if masque {
-        s1.push(Variant::new("MASQUE h3", Proto::Masque, false, first(&saved.h3)));
-        s1.push(Variant::new("MASQUE h2", Proto::Masque, true, first(&saved.h2)));
-    }
-    if let Some(last) = remembered(store) {
-        if let Some(i) = s1.iter().position(|x| x.name == last) {
-            let x = s1.remove(i);
-            s1.insert(0, x);
-        }
-    }
-    let mut stages = vec![s1];
-    if masque {
-        let h2 = first(&saved.h2);
-        let h3 = first(&saved.h3);
-        let mk = |name: String, h2f: bool, ech: Option<&'static str>, sni: Option<&'static str>, frag: bool| {
-            let mut v = Variant::new(&name, Proto::Masque, h2f, if h2f { h2.clone() } else { h3.clone() });
-            v.ech = ech;
-            v.sni = sni;
-            v.fragment = frag;
-            v
-        };
-        let mut s2 = vec![mk("MASQUE h2 + fragment".into(), true, None, None, true)];
-        let mut s3 = Vec::new();
-        for (i, (label, spec)) in ECH_LIST.iter().enumerate() {
-            let v = mk(format!("MASQUE h2 + {label}"), true, Some(*spec), None, false);
-            if i < 2 { s2.push(v) } else { s3.push(v) }
-        }
-        s2.push(mk("MASQUE h2 + other SNI".into(), true, None, Some("consumer-masque.cloudflareclient.com"), false));
-        let mut s4 = vec![
-            mk("MASQUE h3 + ECH".into(), false, Some(ECH_LIST[0].1), None, false),
-            mk("MASQUE h3 + ECH·DoH CF".into(), false, Some(ECH_LIST[1].1), None, false),
-            mk("MASQUE h2 + ECH + fragment".into(), true, Some(ECH_LIST[1].1), None, true),
-        ];
+    let direct = |pinned: bool| -> Vec<Variant> {
+        let pick = |l: &[scan::Found]| if pinned { first(l) } else { None };
+        let mut v: Vec<Variant> = Vec::new();
         if wg {
-            let mut w = Variant::new("WireGuard + gfw noize", Proto::Wg, false, first(&saved.wg));
-            w.noize = Some("gfw");
-            s4.push(w);
+            v.push(Variant::new("WireGuard", Proto::Wg, false, pick(&saved.wg)));
         }
-        stages.push(s2);
-        stages.push(s3);
-        stages.push(s4);
+        if masque {
+            v.push(Variant::new("MASQUE h3", Proto::Masque, false, pick(&saved.h3)));
+            v.push(Variant::new("MASQUE h2", Proto::Masque, true, pick(&saved.h2)));
+        }
+        v
+    };
+    let mut stages: Vec<Vec<Variant>> = Vec::new();
+    if scanner && !saved.is_empty() {
+        stages.push(direct(true));
     }
-    stages
+    stages.push(direct(false));
+    // the one that won last time goes first inside the first stage
+    if let Some(last) = remembered(store) {
+        if let Some(i) = stages[0].iter().position(|x| x.name == last) {
+            let x = stages[0].remove(i);
+            stages[0].insert(0, x);
+        }
+    }
+    let n_direct = stages.len();
+    if !masque {
+        return (stages, n_direct);
+    }
+
+    let h2 = first(&saved.h2);
+    let h3 = first(&saved.h3);
+    let mk = |name: String, h2f: bool, ech: Option<&'static str>, sni: Option<&'static str>, frag: bool| {
+        let mut v = Variant::new(&name, Proto::Masque, h2f, if h2f { h2.clone() } else { h3.clone() });
+        v.ech = ech;
+        v.sni = sni;
+        v.fragment = frag;
+        v
+    };
+    let mut s2 = vec![mk("MASQUE h2 + fragment".into(), true, None, None, true)];
+    let mut s3 = Vec::new();
+    for (i, (label, spec)) in ECH_LIST.iter().enumerate() {
+        let v = mk(format!("MASQUE h2 + {label}"), true, Some(*spec), None, false);
+        if i < 2 { s2.push(v) } else { s3.push(v) }
+    }
+    s2.push(mk("MASQUE h2 + other SNI".into(), true, None, Some("consumer-masque.cloudflareclient.com"), false));
+    let mut s4 = vec![
+        mk("MASQUE h3 + ECH".into(), false, Some(ECH_LIST[0].1), None, false),
+        mk("MASQUE h3 + ECH·DoH CF".into(), false, Some(ECH_LIST[1].1), None, false),
+        mk("MASQUE h2 + ECH + fragment".into(), true, Some(ECH_LIST[1].1), None, true),
+    ];
+    let mut noized = None;
+    if wg {
+        let mut w = Variant::new("WireGuard + gfw noize", Proto::Wg, false, first(&saved.wg));
+        w.noize = Some("gfw");
+        s4.push(w.clone());
+        noized = Some(w);
+    }
+    stages.push(s2);
+    stages.push(s3);
+    stages.push(s4);
+
+    // WARP in WARP: a WireGuard tunnel first (obfuscated), a MASQUE h2 tunnel inside it. The inner one runs over
+    // TCP, which is what can be carried through the outer one's SOCKS5 port (WireGuard and h3 are UDP).
+    if let Some(outer) = noized {
+        let mut inner = mk("WARP in WARP".into(), true, None, None, false);
+        inner.peer = None;
+        inner.via = Some(Via::Warp(Box::new(outer)));
+        stages.push(vec![inner]);
+    }
+    // WARP through Psiphon: Psiphon is the carrier, WARP (MASQUE h2, plain or fragmenting) runs inside it.
+    let mut p1 = mk("Psiphon + MASQUE h2".into(), true, None, None, false);
+    let mut p2 = mk("Psiphon + MASQUE h2 + fragment".into(), true, None, None, true);
+    for p in [&mut p1, &mut p2] {
+        p.peer = None;
+        p.via = Some(Via::Psiphon);
+    }
+    stages.push(vec![p1, p2]);
+
+    // A tuned setup that won last time is tried first among the tuning stages (it costs one race, not four).
+    if let Some(last) = remembered(store) {
+        let mut hit = None;
+        for st in stages.iter_mut().skip(n_direct) {
+            if let Some(i) = st.iter().position(|x| x.name == last) {
+                hit = Some(st.remove(i));
+                break;
+            }
+        }
+        if let Some(v) = hit {
+            stages.insert(n_direct, vec![v]);
+        }
+        stages.retain(|s| !s.is_empty());
+    }
+    (stages, n_direct)
 }
 
-/// Starts one Aether tunnel and waits until traffic flows through it.
+/// Starts one Aether tunnel (behind its parent tunnel, if the setup is chained) and waits until traffic flows.
 async fn run(store: &Store, v: &Variant, port: u16, secs: u64, say: Option<Say<'_>>) -> Result<Instance, String> {
     let bins = bins(store).await?;
-    let mut p = Proc::spawn(store, &bins.aether, &v.env(store, port), port)?;
-    let ping = wait_ready(&mut p, Duration::from_secs(secs), say, &v.name).await?;
+    let mut chain: Vec<Proc> = Vec::new();
+    let mut upstream: Option<u16> = None;
+    match &v.via {
+        Some(Via::Psiphon) => {
+            let pp = free_port()?;
+            let env = psiphon_env(store, &bins, &Front::load(store), "auto", pp, None)?;
+            let mut p = Proc::spawn(store, &bins.aether, &env, pp)?;
+            wait_ready(&mut p, Duration::from_secs(secs), None, "Psiphon").await.map_err(|x| format!("Psiphon: {x}"))?;
+            mark_psiphon(store);
+            upstream = Some(pp);
+            chain.push(p);
+        }
+        Some(Via::Warp(outer)) => {
+            let pp = free_port()?;
+            let mut p = Proc::spawn(store, &bins.aether, &outer.env(store, pp, None), pp)?;
+            wait_ready(&mut p, Duration::from_secs(secs), None, &outer.name).await.map_err(|x| format!("{}: {x}", outer.name))?;
+            upstream = Some(pp);
+            chain.push(p);
+        }
+        None => {}
+    }
+    // the inner tunnel only has to get through the outer one: it needs less time than the outer one did
+    let inner_secs = if chain.is_empty() { secs } else { 45 };
+    let mut p = Proc::spawn(store, &bins.aether, &v.env(store, port, upstream), port)?;
+    let ping = wait_ready(&mut p, Duration::from_secs(inner_secs), say, &v.name).await?;
     let pinned = v.peer.as_deref().and_then(|s| s.parse::<SocketAddr>().ok()).map(|a| a.ip());
-    Ok(Instance { socks_port: port, proc: p, name: v.name.clone(), ping_ms: ping.as_millis() as u64, pinned })
+    Ok(Instance { socks_port: port, proc: p, name: v.name.clone(), ping_ms: ping.as_millis() as u64, pinned, chain })
 }
 
 /// Races the given setups side by side on the real network; the first tunnel that carries traffic wins and
@@ -558,7 +658,8 @@ async fn race(vs: Vec<Variant>) -> Option<Instance> {
 }
 
 impl Instance {
-    /// Type "Aether": WireGuard vs MASQUE, h3 vs h2, ECH / fragment / SNI, all decided by what really works.
+    /// Type "Aether": plain WireGuard / MASQUE first, straight away; when none of them carries traffic the
+    /// tuning stages take over (h2 / h3 with fragmenting, SNI, ECH, WARP in WARP, WARP through Psiphon).
     pub async fn start(store: &Store, scanner: bool, say: Say<'_>) -> Result<Instance, String> {
         cancel_prepare();
         bins(store).await?;
@@ -571,17 +672,22 @@ impl Instance {
             return Err(NOT_REGISTERED.into());
         }
         let used = if scanner && !scan::load(store).is_empty() { "saved endpoints" } else { "its own scan" };
-        for stage in plan(store, scanner, m, w) {
+        let (stages, n_direct) = plan(store, scanner, m, w);
+        for (si, stage) in stages.into_iter().enumerate() {
             for chunk in stage.chunks(par()) {
                 let names: Vec<&str> = chunk.iter().map(|v| v.name.as_str()).collect();
-                say(format!("Testing {} ({used})…", names.join(" · ")));
+                if si < n_direct {
+                    say(format!("Connecting {} ({used})…", names.join(" · ")));
+                } else {
+                    say(format!("Direct setups failed, tuning: {}…", names.join(" · ")));
+                }
                 if let Some(inst) = race(chunk.to_vec()).await {
                     remember(store, &inst.name);
                     return Ok(inst);
                 }
             }
         }
-        Err("No Aether setup (WireGuard, MASQUE h3 / h2, ECH, fragmenting) gets through on this network".into())
+        Err("No Aether setup (WireGuard, MASQUE, ECH, fragmenting, WARP in WARP, Psiphon chain) gets through on this network".into())
     }
 
     /// Type "Psiphon": `aether --psiphon-only`, Psiphon picks its own locations. Domain-fronting entries from
@@ -603,7 +709,7 @@ impl Instance {
             match wait_ready(&mut p, Duration::from_secs(secs), Some(say), what).await {
                 Ok(d) => {
                     mark_psiphon(store);
-                    return Ok(Instance { socks_port: port, proc: p, name: what.to_string(), ping_ms: d.as_millis() as u64, pinned: None });
+                    return Ok(Instance { socks_port: port, proc: p, name: what.to_string(), ping_ms: d.as_millis() as u64, pinned: None, chain: Vec::new() });
                 }
                 Err(x) => last = x,
             }
