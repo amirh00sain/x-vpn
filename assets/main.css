@@ -158,13 +158,8 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 .netb.open{color:var(--green);background:rgba(48,209,88,.14)}
 .netb:focus-visible{outline:2px solid var(--red);outline-offset:2px}
 .npanel{position:absolute;z-index:30;left:14px;right:14px;top:calc(64px + env(safe-area-inset-top,0px));padding:6px;border-radius:20px;transform-origin:top left;
-  background:linear-gradient(180deg,rgba(255,255,255,.16),rgba(255,255,255,.05)),rgba(30,30,34,.84);
-  border:1px solid rgba(255,255,255,.18);box-shadow:0 22px 48px rgba(0,0,0,.6),inset 0 1px 0 rgba(255,255,255,.28);
+  background:#1c1c20;border:1px solid #34343a;box-shadow:0 22px 48px rgba(0,0,0,.7);
   animation:gmenu .24s cubic-bezier(.16,.84,.24,1) both}
-@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
-  .npanel{background:linear-gradient(180deg,rgba(255,255,255,.18),rgba(255,255,255,.04)),rgba(40,40,46,.46);
-    -webkit-backdrop-filter:blur(24px) saturate(1.7);backdrop-filter:blur(24px) saturate(1.7)}
-}
 .npanel .li{border-bottom:1px solid rgba(255,255,255,.1);border-radius:14px 14px 0 0}
 .pr{display:flex;align-items:center;gap:12px;width:100%;padding:13px 14px;border-radius:12px;text-align:left;color:var(--fg);transition:background-color .2s}
 .pr .k{width:68px;flex:none;color:var(--mut);font-size:13.5px;font-weight:600;letter-spacing:.02em}
@@ -196,6 +191,8 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 .seg .hl{position:absolute;top:4px;bottom:4px;left:4px;width:calc(33.3333% - 2.667px);border-radius:11px;background:rgba(255,255,255,.12);transform:translateX(calc(var(--i)*100%));transition:transform .3s cubic-bezier(.3,1.2,.5,1)}
 .seg button{position:relative;flex:1;padding:8px 0;font-size:14px;font-weight:600;color:var(--mut)}
 .seg button.on{color:var(--fg)}
+.grp.acc{margin-bottom:14px}
+.grp.acc:not(.open) .li{border-bottom:0}
 .acc .accb{padding:4px 14px 14px;border-top:1px solid var(--line)}
 .acc.open .chev{transform:rotate(180deg)}
 .addrow{display:flex;gap:8px;margin-top:10px}

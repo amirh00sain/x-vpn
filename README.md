@@ -84,6 +84,9 @@ TUN and the engine's SOCKS port, so it works the same in every mode.
 
 ## TUN safety
 
+> **Note:** the TUN switch (and the Kill switch, which only applies to TUN) was removed from Settings on desktop; the connection self-test ("Testing the tunnel") is gone too. Android still uses its VpnService.
+
+
 * **IPv6** is not tunnelled, so it is blocked while TUN is up. Linux: black-hole routes. Windows: a Windows
   Firewall rule (`X VPN IPv6 block`) on the physical adapters; apps fall back to IPv4 at once.
 * **Kill switch** (Settings, TUN only, on by default). While the tunnel is up, everything that is not going

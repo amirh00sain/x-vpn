@@ -693,13 +693,6 @@ fn SettingsTab() -> Element {
 
     let mut open = use_signal(|| false);
     let p_reg = (ctx.reg)();
-    let android = cfg!(target_os = "android");
-    let tun_sub = if android {
-        "Always on for Android (VpnService)"
-    } else {
-        "Route the whole system, not only apps that use a proxy. Asks for administrator rights"
-    };
-
     rsx! {
         div { class: "scroll",
             div { class: "col",
@@ -732,10 +725,6 @@ fn SettingsTab() -> Element {
                 }
                 if p.kind == Kind::Psiphon { PsiphonBox {} }
                 div { class: "grp rise", style: "--d:2",
-                    Row { title: "TUN mode", sub: tun_sub, on: p.tun, disabled: android,
-                        onclick: move |_| { let mut n = prefs(); n.tun = !n.tun; prefs.set(n); save(n); } }
-                    Row { title: "Kill switch", sub: "TUN only: block all traffic if the tunnel or engine stops. Your local network stays reachable", on: p.kill_switch, disabled: android,
-                        onclick: move |_| { let mut n = prefs(); n.kill_switch = !n.kill_switch; prefs.set(n); save(n); } }
                     Row { title: "Bypass .ir sites", sub: "Iranian websites connect directly (system proxy mode only)", on: p.bypass_ir,
                         onclick: move |_| { let mut n = prefs(); n.bypass_ir = !n.bypass_ir; prefs.set(n); save(n); } }
                     Row { title: "Turn on scanner", sub: "Adds a Scan tab (WireGuard, MASQUE, Tor) that finds and saves the fastest endpoint. Connect (Tor, Aether) then uses it", on: p.scanner,

@@ -176,7 +176,7 @@ impl Kind {
             Kind::Tor => "Bridges and obfs4: slower, built to beat blocking",
             Kind::Opera => "Opera's free servers: fast, finds a server by itself",
             Kind::Veepn => "VeePN's free network: fully automatic, picks the fastest location",
-            Kind::Aether => "WARP: WireGuard or MASQUE (h3 / h2 / ECH), chosen for your network",
+            Kind::Aether => "WARP: WireGuard or MASQUE, chosen for your network",
             Kind::Psiphon => "Psiphon's network: connects to its locations, domain fronting",
             Kind::Auto => "Tests every method, you pick by ping and speed",
         }
@@ -265,9 +265,8 @@ impl Prefs {
         if v.len() == 7 {
             p.scanner = b(v[6]);
         }
-        if cfg!(target_os = "android") {
-            p.tun = true;
-        }
+        // Android is always VpnService; on desktop the TUN mode is gone, so an old saved "on" is ignored.
+        p.tun = cfg!(target_os = "android");
         Some(p)
     }
 }
