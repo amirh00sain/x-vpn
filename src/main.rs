@@ -919,7 +919,9 @@ fn HomeTab() -> Element {
     let (up_bps, down_bps) = (ctx.speed)();
     let (dl, ul) = (rate(down_bps), rate(up_bps));
     let auto_rows = (ctx.auto)();
-    let aether_mode = if ctx.prefs.peek().kind == Kind::Aether { Some(ctx.prefs.peek().aether_proto) } else { None };
+    // Read prefs with `()` (not `peek()`) so this component subscribes to it and re-renders when the mode changes.
+    let cur_prefs = (ctx.prefs)();
+    let aether_mode = if cur_prefs.kind == Kind::Aether { Some(cur_prefs.aether_proto) } else { None };
 
     let orb = match status {
         Status::Off => "orb",

@@ -327,6 +327,12 @@ impl Proc {
         let pick = g.iter().rev().find(|l| l.contains("[-]") || l.contains("Error") || l.contains("ERROR")).or_else(|| g.back());
         let Some(l) = pick else { return "stopped without output".into() };
         let mut out = short(l);
+        // Linux: psiphon-tunnel-core tries to attach a BPF program to its TCP sockets and the kernel refuses
+        // ("setSocketBPF failed ... operation not permitted"). Every meek / fronted dial then fails, which is the
+        // fallback that works on filtered networks, so say so instead of leaving it buried in a truncated line.
+        if g.iter().any(|x| x.contains("setSocketBPF failed")) && !out.contains("setSocketBPF") {
+            out = format!("{out}; Psiphon's meek connections fail with setSocketBPF: operation not permitted");
+        }
         if l.contains("stopped before") {
             let cause = g.iter().rev().filter(|x| *x != l).find(|x| {
                 let lc = x.to_ascii_lowercase();
@@ -923,10 +929,13 @@ impl Instance {
         }
         let last = errors.join(" · ");
         let low = last.to_ascii_lowercase();
-        let hint = if low.contains("datastore") || low.contains("opendb") || (low.contains("timeout") && low.contains("psiphon")) {
-            " Psiphon's local database could not be opened; every attempt gets a fresh data folder, so retry once more."
+        let hint = if low.contains("setsocketbpf") {
+            let path = bins.psiphon.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "psiphon-tunnel-core".into());
+            format!(" The kernel refuses Psiphon's socket BPF program (needs network privileges). On Linux try once: sudo setcap cap_net_admin,cap_net_raw+ep {path}")
+        } else if low.contains("datastore") || low.contains("opendb") || (low.contains("timeout") && low.contains("psiphon")) {
+            " Psiphon's local database could not be opened; every attempt gets a fresh data folder, so retry once more.".to_string()
         } else {
-            ""
+            String::new()
         };
         Err(format!("Psiphon didn't connect ({last}).{hint} Full output: aether/last-run.log in the app's config folder"))
     }
