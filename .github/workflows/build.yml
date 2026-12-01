@@ -126,6 +126,18 @@ jobs:
           find "$APPDIR" \( -name 'libwayland-*' -o -name 'libEGL*' -o -name 'libGLESv2*' -o -name 'libGLX*' \
             -o -name 'libGLdispatch*' -o -name 'libgbm*' -o -name 'libdrm*' -o -name 'libGL.so*' \) -print -delete
 
+          # Tray: libayatana-appindicator is dlopen()ed at run time, so nothing bundles it, and hosts without it
+          # (Arch / Hyprland setups often) silently get no tray icon. Ship it and let the executable find it.
+          LIBDIR="$APPDIR/usr/lib/x86_64-linux-gnu"
+          mkdir -p "$LIBDIR"
+          for so in libayatana-appindicator3.so.1 libayatana-indicator3.so.7 libdbusmenu-gtk3.so.4 libdbusmenu-glib.so.4; do
+            test -e "/usr/lib/x86_64-linux-gnu/$so" || { echo "missing $so on the runner"; exit 1; }
+            cp -L "/usr/lib/x86_64-linux-gnu/$so" "$LIBDIR/$so"
+            patchelf --set-rpath '$ORIGIN' "$LIBDIR/$so"
+          done
+          EXE="$(find "$APPDIR/usr/bin" -maxdepth 1 -type f -perm -u+x | head -n1)"
+          patchelf --add-rpath '$ORIGIN/../lib/x86_64-linux-gnu' "$EXE"
+
           curl -fL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage
           chmod +x appimagetool
           mkdir -p dist
