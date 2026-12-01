@@ -48,11 +48,17 @@
 | **Opera** | Opera's free VPN (SurfEasy), written in Rust in `src/engine/opera/`. Press connect and it does everything: finds the API through DNS-over-HTTPS, registers an anonymous device, **discovers** the servers of all regions, tests them in parallel, keeps the working ones (fastest first, the rest as fail-over) and renews the login every 4 h. |
 | **VeePN** | The free VeePN network (the one behind the Chrome extension), a Rust port of the Python VPeeN client's protocol in `src/engine/veepn/`. Fully automatic: it races all of VeePN's API domains (DNS-over-HTTPS when system DNS lies, Tor as a last resort), logs in as a guest, asks for the servers of **every** free location, tests them all with a real `CONNECT` and uses the **fastest location**; the rest stay as fail-over. Credentials are renewed every 3 h or as soon as a server refuses them. |
 
-| **Aether** | Cloudflare WARP through [Aether](https://github.com/CluvexStudio/Aether) (`src/engine/aether/`, run as a child process like Tor). With this type selected, the **Connect button is a WireGuard ↔ MASQUE switch**: every tap flips the transport (shown under the button) and connects immediately with the current automatic values. The chosen transport is tried straight first (saved Scan-tab endpoints, then Aether's own scan). Only if it fails, the existing automatic tuning takes over: h2 + fragmenting / other SNI / **ECH** with every resolver of `ECH_LIST` (UDP, DoH, fronted DoH, TCP), ECH over h3, obfuscated WireGuard, **WARP in WARP**, then WARP **chained through Psiphon**. Registers itself if needed (after the first connect through another type if the API is blocked). The system proxy works. |
+| **Aether** | Cloudflare WARP through [Aether](https://github.com/CluvexStudio/Aether) (`src/engine/aether/`, run as a child process like Tor). A three-way selector on Home picks the transport: **Auto · WireGuard · MASQUE** (Connect no longer flips anything; picking another one while connected restarts the tunnel with it). **Auto** tests WireGuard, MASQUE h3 and MASQUE h2 side by side; **WireGuard** and **MASQUE** use only their own transport (MASQUE tests h3 and h2 together). All setups run through one sliding window (4 processes on Android, 6 on desktop): as soon as one fails the next starts, the first tunnel that carries traffic wins. Order: plain setups (saved Scan-tab endpoints, then Aether's own scan), then tuned ones with h3 and h2 interleaved: fragmenting, **ECH** with every resolver of `ECH_LIST`, other SNI, obfuscated WireGuard, **WARP in WARP** (Auto only), WARP **chained through Psiphon**. Every attempt works on its own copy of the config, and a failed attempt's output is kept in `aether/logs/` (the error shows each setup's reason). Registers itself if needed. The Scan tab scans MASQUE h3 and h2 at the same time. The system proxy works. |
 | **Psiphon** | `aether --psiphon-only`: connects to Psiphon's locations by itself. **CDN fronting, automatic and direct shapes are raced in parallel** (each with a fresh data folder), so the first that carries traffic wins instead of waiting 150 s for a shape that may never come up. Settings → Psiphon (accordion, closed by default) takes SNI names and IPs that go **only** to Psiphon's CDN domain-fronting scan. |
 | **Auto** | Starts Aether, Psiphon, Opera, VeePN, Firefox and Tor side by side; each one that connects shows up on Home with **ping and speed** (a method that hasn't connected after **30 s** is dropped, nobody waits for it). It **connects to the best result by itself** (median ping, steady-state speed, tap any row to override), then the rest are stopped and the system proxy is set up for it. |
 
 Settings top centre: two pills, **MASQUE** and **WARP** (WireGuard), green = registered, red = not yet. At first launch the app registers MASQUE + WireGuard identities and does Psiphon's first bootstrap in the background, and again right after the first successful connect if something is still red.
+
+Settings → **Log** adds a **Log** tab to the left of Home: a live, colour-coded list of what the app is doing (connect steps and
+results, scans, update progress, the output of the Aether processes, each Aether setup that failed and why). Level chips
+(All · Warnings · Errors with counts), search, pause / follow, copy (what is shown) and clear. The log is kept in memory
+only (last 1500 lines, nothing is written to disk) and is collected while the toggle is off too, so turning it on after a
+failed connect still shows what happened.
 
 Scan tab (Settings → Turn on scanner) has three sub-tabs, **WireGuard · MASQUE · Tor**, each one button; the fastest endpoints (top 3 per kind) are saved.
 
@@ -72,6 +78,12 @@ x-vpn --disconnect
 x-vpn --type tor|opera|veepn|aether|psiphon|firefox|auto [--connect]
 x-vpn --quit
 ```
+
+**Hyprland / Sway / other bare compositors.** The tray icon is a StatusNotifierItem, so it needs a bar that hosts one
+(Waybar: add `"tray"` to `modules-right`; or `snixembed`/`nm-applet`-style hosts). The AppImage now ships
+`libayatana-appindicator3` itself, so nothing extra has to be installed. If no tray host is running when the window is
+hidden while connected, a desktop notification says so, and these still work: `x-vpn` (show), `x-vpn --toggle`,
+`x-vpn --quit`, e.g. `bind = SUPER, V, exec, x-vpn --toggle` in `hyprland.conf`.
 
 ## Theme
 

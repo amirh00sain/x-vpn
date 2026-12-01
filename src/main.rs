@@ -1,6 +1,7 @@
 use dioxus::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod applog;
 mod engine;
 #[cfg(feature = "desktop")]
 mod ipc;
@@ -69,12 +70,15 @@ const TRAY_RGBA: &[u8] = include_bytes!("../icons/tray32.rgba");
 // Icons (Material "settings", Simple Icons Telegram / GitHub, musicxs "home")
 const I_HOME: &str = "M3 11.5 12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z";
 const I_GEAR: &str = "M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.488.488 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z";
+const I_LOG: &str = "M20 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm0 14H4V8h16v10zm-2-1h-6v-2h6v2zM7.5 17l-1.41-1.41L8.67 13l-2.58-2.59L7.5 9l4 4-4 4z";
 const I_SCAN: &str = "M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z";
+const I_SUPPORT: &str = "M12 1c-4.97 0-9 4.03-9 9v7c0 1.66 1.34 3 3 3h3v-8H5v-2c0-3.87 3.13-7 7-7s7 3.13 7 7v2h-4v8h4v1h-7v2h6c1.66 0 3-1.34 3-3V10c0-4.97-4.03-9-9-9z";
 const I_TG: &str = "M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z";
 const I_GH: &str = "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12";
 
 const TG_URL: &str = "https://t.me/amirh00sain";
 const GH_URL: &str = "https://github.com/amirh00sain";
+const SUPPORT_URL: &str = "https://t.me/spider_vpn1";
 
 #[derive(Clone, PartialEq)]
 enum Msg {
@@ -177,6 +181,8 @@ struct Ctx {
     speed: Signal<(u64, u64)>,
     /// Saved settings are loaded (commands from the tray / command line wait for it).
     ready: Signal<bool>,
+    /// The Log tab's entries (copied from `applog` while the Log setting is on).
+    logs: Signal<Vec<applog::Entry>>,
 }
 
 /// AppImage only: the CI step "Make the AppImage distro-independent" rewrites the absolute `/usr`
@@ -262,14 +268,7 @@ fn toggle(ctx: Ctx) {
         Status::Off => {
             status.set(Status::Connecting);
             msg.set(Msg::None);
-            let mut p = prefs();
-            // With Aether selected the orb itself is the WireGuard ↔ MASQUE switch: every connect flips the
-            // transport, saves it, and connects immediately with the existing automatic values.
-            if p.kind == Kind::Aether {
-                p.aether_proto = p.aether_proto.other();
-                prefs.set(p);
-                save(p);
-            }
+            let p = prefs();
             let gen = CANCEL_GEN.load(Ordering::SeqCst);
             spawn(async move {
                 let say = move |s: String| {
@@ -295,6 +294,29 @@ fn toggle(ctx: Ctx) {
                 }
             });
         }
+    }
+}
+
+/// The Aether selector on Home. Picking another transport saves it; while connected, the tunnel is restarted with it.
+fn set_aether_mode(ctx: Ctx, m: AetherProto) {
+    let Ctx { mut prefs, mut status, mut msg, .. } = ctx;
+    if status() == Status::Connecting {
+        return;
+    }
+    let mut n = prefs();
+    if n.aether_proto == m {
+        return;
+    }
+    n.aether_proto = m;
+    prefs.set(n);
+    save(n);
+    if status() == Status::On {
+        spawn(async move {
+            engine::disconnect().await;
+            msg.set(Msg::None);
+            status.set(Status::Off);
+            toggle(ctx);
+        });
     }
 }
 
@@ -343,6 +365,53 @@ fn run_cmd(ctx: Ctx, cmd: &str) {
     }
 }
 
+/// Linux: is a StatusNotifier host running (Waybar's `tray` module, KDE, GNOME's AppIndicator extension, ...)?
+/// `None` = can't tell (no gdbus / dbus-send / busctl). Hyprland has no tray of its own, so without a bar that
+/// provides one the icon has nowhere to go; the window then hides with nothing to bring it back (see `use_desktop`).
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+fn tray_host() -> Option<bool> {
+    use std::process::{Command, Stdio};
+    const NAME: &str = "org.kde.StatusNotifierWatcher";
+    let run = |prog: &str, args: &[&str]| -> Option<String> {
+        let o = Command::new(prog).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    if let Some(o) = run(
+        "gdbus",
+        &["call", "--session", "--dest", "org.freedesktop.DBus", "--object-path", "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.NameHasOwner", NAME],
+    ) {
+        return Some(o.contains("true"));
+    }
+    let arg = format!("string:{NAME}");
+    if let Some(o) = run(
+        "dbus-send",
+        &["--session", "--print-reply", "--dest=org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus.NameHasOwner", &arg],
+    ) {
+        return Some(o.contains("true"));
+    }
+    run("busctl", &["--user", "--no-legend", "list"]).map(|o| o.contains(NAME))
+}
+
+/// Assume a tray exists until `tray_host` says otherwise.
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+static TRAY_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The window was hidden while connected but no tray can bring it back: say how to get it back (best effort).
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+fn hint_no_tray() {
+    let _ = std::process::Command::new("notify-send")
+        .args([
+            "-a",
+            "X VPN",
+            "X VPN is still running",
+            "No system tray found. Run `x-vpn` to show the window, `x-vpn --toggle` to connect / disconnect, `x-vpn --quit` to quit.",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
 /// Desktop only: tray icon (Show / Connect / Disconnect / Type / Quit), the single-instance command socket, and the
 /// background rule: the window only hides when closed, and once the VPN is off a hidden app ends.
 #[cfg(feature = "desktop")]
@@ -373,6 +442,7 @@ fn use_desktop(ctx: Ctx) {
             let icon = DioxusTrayIcon::from_rgba(TRAY_RGBA.to_vec(), 32, 32).ok();
             std::rc::Rc::new(init_tray_icon(menu, icon))
         }))
+        .map_err(|_| eprintln!("x-vpn: no tray icon (libayatana-appindicator3 / libappindicator3 can't be loaded)"))
         .ok()
     });
     use_tray_menu_event_handler(move |ev| ipc::push(ev.id.0.clone()));
@@ -395,13 +465,35 @@ fn use_desktop(ctx: Ctx) {
     });
 
     // Closing the window only hides it. Connected: keep running in the background. VPN off + hidden: nothing left to do.
+    // Without a tray host (Hyprland without a bar's tray module) nothing could bring a hidden window back, so a
+    // notification says how; the tray host is re-checked every few seconds (a bar started later is picked up, the
+    // appindicator library attaches to it by itself).
     use_future(move || async move {
+        let mut tick = 0u32;
+        let mut was_visible = true;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            if *ctx.ready.peek() && *ctx.status.peek() == Status::Off && !dioxus::desktop::window().is_visible() {
+            tick += 1;
+            #[cfg(target_os = "linux")]
+            if tick % 5 == 1 {
+                if let Ok(Some(h)) = tokio::task::spawn_blocking(tray_host).await {
+                    TRAY_HOST.store(h, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            if !*ctx.ready.peek() {
+                continue;
+            }
+            let visible = dioxus::desktop::window().is_visible();
+            let status = *ctx.status.peek();
+            if status == Status::Off && !visible {
                 ipc::cleanup();
                 std::process::exit(0);
             }
+            #[cfg(target_os = "linux")]
+            if was_visible && !visible && status != Status::Off && !TRAY_HOST.load(std::sync::atomic::Ordering::Relaxed) {
+                hint_no_tray();
+            }
+            was_visible = visible;
         }
     });
 }
@@ -539,11 +631,20 @@ fn App() -> Element {
         ip: Signal::new(IpUi::None),
         speed: Signal::new((0, 0)),
         ready: Signal::new(false),
+        logs: Signal::new(Vec::new()),
     });
 
     // Load saved prefs, then honour "connect on launch".
     use_future(move || async move {
         engine::recover(); // undo a system proxy left behind by a crashed run
+        // the webview knows the time zone: the Log tab shows local time
+        let mut tz = document::eval("dioxus.send(String(new Date().getTimezoneOffset()))");
+        if let Ok(m) = tz.recv::<String>().await {
+            if let Ok(m) = m.parse::<i64>() {
+                applog::set_utc_offset_minutes(-m);
+            }
+        }
+        applog::info("app", format!("X VPN {} started", env!("CARGO_PKG_VERSION")));
         let mut ev = document::eval("dioxus.send(localStorage.getItem('ovpn')||'')");
         if let Ok(s) = ev.recv::<String>().await {
             if let Some(p) = Prefs::decode(&s) {
@@ -622,6 +723,27 @@ fn App() -> Element {
         }
     });
 
+    // The Log tab: copy the log buffer into the UI whenever it changed (only while the Log setting is on).
+    use_future(move || async move {
+        let mut seen = u64::MAX;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            let mut logs = ctx.logs;
+            if !ctx.prefs.peek().log {
+                if seen != u64::MAX {
+                    seen = u64::MAX;
+                    logs.set(Vec::new());
+                }
+                continue;
+            }
+            let v = applog::version();
+            if v != seen {
+                seen = v;
+                logs.set(applog::snapshot());
+            }
+        }
+    });
+
     // Registration pills (Settings) and the Auto list (Home, while an Auto connect is running).
     use_future(move || async move {
         loop {
@@ -644,8 +766,16 @@ fn App() -> Element {
         if tab() == 0 { " t0" } else { "" }
     );
     let scanner = (ctx.prefs)().scanner;
-    // Tabs are 0 Home, 1 Scan, 2 Settings; the highlight position skips Scan while it is hidden.
-    let pos = if scanner { tab() } else if tab() == 2 { 1 } else { 0 };
+    let log_on = (ctx.prefs)().log;
+    // Tab ids: 0 Home, 1 Scan, 2 Settings, 3 Log. On screen the order is Log · Home · Scan · Settings, and Log and
+    // Scan only exist while their Settings toggles are on; the highlight follows the position in that order.
+    let order: Vec<usize> = [log_on.then_some(3), Some(0), scanner.then_some(1), Some(2)].into_iter().flatten().collect();
+    let pos = order.iter().position(|t| *t == tab()).unwrap_or(0);
+    let tabs_class = match order.len() {
+        2 => "tabs",
+        3 => "tabs t3",
+        _ => "tabs t4",
+    };
 
     rsx! {
         style { dangerous_inner_html: MAIN_CSS }
@@ -699,10 +829,20 @@ fn App() -> Element {
                 div { class: if tab() == 1 { "screen on" } else { "screen" }, ScanTab {} }
             }
             div { class: if tab() == 2 { "screen on" } else { "screen" }, SettingsTab {} }
+            // The Log screen and its tab only exist while "Log" is on (Settings).
+            if log_on {
+                div { class: if tab() == 3 { "screen on" } else { "screen" }, LogTab {} }
+            }
 
             div { class: "dock",
-                div { class: if scanner { "tabs t3" } else { "tabs" }, style: "--i:{pos}",
+                div { class: "{tabs_class}", style: "--i:{pos}",
                     div { class: "hl" }
+                    if log_on {
+                        button { class: if tab() == 3 { "on" } else { "" }, onclick: move |_| tab.set(3),
+                            svg { class: "ic", view_box: "0 0 24 24", path { d: I_LOG } }
+                            "Log"
+                        }
+                    }
                     button { class: if tab() == 0 { "on" } else { "" }, onclick: move |_| tab.set(0),
                         svg { class: "ic", view_box: "0 0 24 24", path { d: I_HOME } }
                         "Home"
@@ -779,12 +919,7 @@ fn HomeTab() -> Element {
     let (up_bps, down_bps) = (ctx.speed)();
     let (dl, ul) = (rate(down_bps), rate(up_bps));
     let auto_rows = (ctx.auto)();
-    let aether_next = if ctx.prefs.peek().kind == Kind::Aether {
-        let a = ctx.prefs.peek().aether_proto;
-        Some((a.name(), a.other().name()))
-    } else {
-        None
-    };
+    let aether_mode = if ctx.prefs.peek().kind == Kind::Aether { Some(ctx.prefs.peek().aether_proto) } else { None };
 
     let orb = match status {
         Status::Off => "orb",
@@ -820,10 +955,14 @@ fn HomeTab() -> Element {
                     _ => rsx! { small { "{sub}" } },
                 }
                 if status == Status::Connecting { small { class: "hint", "Tap the button to cancel" } }
-                if let Some((now, next)) = aether_next {
-                    if status != Status::On {
-                        small { class: "hint", "Transport: {now} · tap switches to {next}" }
+                if let Some(cur) = aether_mode {
+                    div { class: if status == Status::Connecting { "amode dis" } else { "amode" }, role: "radiogroup",
+                        for m in AetherProto::ALL {
+                            button { key: "{m.name()}", class: if cur == m { "on" } else { "" }, role: "radio",
+                                onclick: move |_| set_aether_mode(ctx, m), "{m.name()}" }
+                        }
                     }
+                    if status != Status::On { small { class: "hint", "{cur.blurb()}" } }
                 }
                 if !upd_note.is_empty() { small { class: "hint upn", "{upd_note}" } }
             }
@@ -886,6 +1025,133 @@ fn HomeTab() -> Element {
                             path { d: "M5 4.5h14" }
                         }
                         span { "{ul}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Log tab: the in-app log (see applog.rs) with level chips, search, pause, copy and clear.
+#[component]
+fn LogTab() -> Element {
+    let ctx: Ctx = use_context();
+    let logs = (ctx.logs)();
+    // 0 = everything, 1 = warnings and errors, 2 = errors only
+    let mut min = use_signal(|| 0u8);
+    let mut query = use_signal(String::new);
+    let mut paused = use_signal(|| false);
+    let mut frozen = use_signal(Vec::<applog::Entry>::new);
+    let mut copied = use_signal(|| false);
+
+    let base: Vec<applog::Entry> = if paused() { frozen() } else { logs };
+    let warns = base.iter().filter(|e| matches!(e.level, applog::Level::Warn | applog::Level::Error)).count();
+    let errs = base.iter().filter(|e| e.level == applog::Level::Error).count();
+    let q = query().to_lowercase();
+    let shown: Vec<applog::Entry> = base
+        .iter()
+        .filter(|e| match min() {
+            1 => matches!(e.level, applog::Level::Warn | applog::Level::Error),
+            2 => e.level == applog::Level::Error,
+            _ => true,
+        })
+        .filter(|e| q.is_empty() || e.msg.to_lowercase().contains(&q) || e.src.contains(q.as_str()))
+        .cloned()
+        .collect();
+    let total = base.len();
+    // only the newest rows are drawn; Copy still takes everything that matches
+    let skip = shown.len().saturating_sub(500);
+    let rows: Vec<applog::Entry> = shown.iter().skip(skip).cloned().collect();
+
+    // follow the newest line, unless the reader scrolled up (or paused)
+    use_effect(move || {
+        let _ = (ctx.logs)();
+        if !*paused.peek() {
+            let _ = document::eval(
+                "var e=document.getElementById('logl');if(e){if(!e.dataset.i||e.scrollHeight-e.scrollTop-e.clientHeight<90){e.scrollTop=e.scrollHeight;e.dataset.i='1'}}",
+            );
+        }
+    });
+
+    let copy_all = {
+        let shown = shown.clone();
+        move |_| {
+            let t = serde_json::to_string(&applog::text(&shown)).unwrap_or_default();
+            let _ = document::eval(&format!(
+                "(function(t){{try{{navigator.clipboard.writeText(t)}}catch(e){{var a=document.createElement('textarea');a.value=t;document.body.appendChild(a);a.select();document.execCommand('copy');a.remove()}}}})({t})"
+            ));
+            copied.set(true);
+            spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+                copied.set(false);
+            });
+        }
+    };
+
+    rsx! {
+        div { class: "logv",
+            div { class: "loghd rise",
+                h1 { "Log" }
+                small { class: "logn", if paused() { "Paused · {total} lines" } else { "{total} lines" } }
+            }
+            div { class: "logbar rise", style: "--d:1",
+                div { class: "logsearch",
+                    svg { class: "ic", view_box: "0 0 24 24", path { d: I_SCAN } }
+                    input { r#type: "text", placeholder: "Search", value: "{query()}", spellcheck: false,
+                        oninput: move |e| query.set(e.value()) }
+                }
+                button { class: if paused() { "logbtn on" } else { "logbtn" }, aria_label: "Pause", title: "Pause / follow",
+                    onclick: move |_| {
+                        if paused() {
+                            paused.set(false);
+                        } else {
+                            frozen.set((ctx.logs)());
+                            paused.set(true);
+                        }
+                    },
+                    svg { class: "ic", view_box: "0 0 24 24",
+                        if paused() { path { d: "M8 5v14l11-7z" } } else { path { d: "M6 5h4v14H6zm8 0h4v14h-4z" } }
+                    }
+                }
+                button { class: if copied() { "logbtn on" } else { "logbtn" }, aria_label: "Copy", title: "Copy what is shown", onclick: copy_all,
+                    svg { class: "ic", view_box: "0 0 24 24",
+                        if copied() { path { d: "M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z" } }
+                        else { path { d: "M16 1H4a2 2 0 0 0-2 2v14h2V3h12V1zm3 4H8a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2zm0 16H8V7h11v14z" } }
+                    }
+                }
+                button { class: "logbtn", aria_label: "Clear", title: "Clear the log",
+                    onclick: move |_| {
+                        applog::clear();
+                        frozen.set(Vec::new());
+                        let mut l = ctx.logs;
+                        l.set(Vec::new());
+                    },
+                    svg { class: "ic", view_box: "0 0 24 24", path { d: "M6 19a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z" } }
+                }
+            }
+            div { class: "logchips rise", style: "--d:2",
+                button { class: if min() == 0 { "on" } else { "" }, onclick: move |_| min.set(0), "All " b { "{total}" } }
+                button { class: if min() == 1 { "on w" } else { "w" }, onclick: move |_| min.set(1), "Warnings " b { "{warns}" } }
+                button { class: if min() == 2 { "on e" } else { "e" }, onclick: move |_| min.set(2), "Errors " b { "{errs}" } }
+            }
+            div { class: "logl", id: "logl",
+                if rows.is_empty() {
+                    div { class: "logempty",
+                        svg { class: "ic", view_box: "0 0 24 24", path { d: I_LOG } }
+                        if total == 0 {
+                            b { "No log yet" }
+                            small { "Connect or run a scan: every step shows up here." }
+                        } else {
+                            b { "Nothing matches" }
+                            small { "Change the search or the filter." }
+                        }
+                    }
+                }
+                for e in rows {
+                    div { key: "{e.id}", class: "lr {e.level.css()}",
+                        span { class: "lt", "{applog::clock(e.ts)}" }
+                        i { class: "ld" }
+                        div { class: "lm", span { class: "ls", "{e.src}" } "{e.msg}" }
                     }
                 }
             }
@@ -1004,15 +1270,13 @@ fn SettingsTab() -> Element {
                 }
                 if p.kind == Kind::Psiphon { PsiphonBox {} }
                 if p.kind == Kind::Firefox { FirefoxBox {} }
-                if p.kind == Kind::Aether {
-                    Row { title: "Aether transport", sub: "Connect switches WireGuard ↔ MASQUE; automatic tuning stays on", on: p.aether_proto == AetherProto::Masque,
-                        onclick: move |_| { let mut n = prefs(); n.aether_proto = n.aether_proto.other(); prefs.set(n); save(n); } }
-                }
                 div { class: "grp rise", style: "--d:2",
                     Row { title: "Bypass .ir sites", sub: "Iranian websites connect directly (system proxy mode only)", on: p.bypass_ir,
                         onclick: move |_| { let mut n = prefs(); n.bypass_ir = !n.bypass_ir; prefs.set(n); save(n); } }
                     Row { title: "Turn on scanner", sub: "Adds a Scan tab (WireGuard, MASQUE, Tor) that finds and saves the fastest endpoint. Connect (Tor, Aether) then uses it", on: p.scanner,
                         onclick: move |_| { let mut n = prefs(); n.scanner = !n.scanner; prefs.set(n); save(n); } }
+                    Row { title: "Log", sub: "Adds a Log tab (left of Home) that shows what the app is doing: connect steps, scans, errors", on: p.log,
+                        onclick: move |_| { let mut n = prefs(); n.log = !n.log; prefs.set(n); save(n); } }
                     Row { title: "Connect on launch", sub: "Start the VPN when the app opens", on: p.auto_connect,
                         onclick: move |_| { let mut n = prefs(); n.auto_connect = !n.auto_connect; prefs.set(n); save(n); } }
                 }
@@ -1024,6 +1288,12 @@ fn SettingsTab() -> Element {
                     a { class: "gh", href: GH_URL, aria_label: "GitHub",
                         onclick: move |e| { e.prevent_default(); platform::open_url(GH_URL); },
                         svg { class: "ic", view_box: "0 0 24 24", path { d: I_GH } }
+                    }
+                    // Support: a full-width row under Telegram and GitHub (as wide as the two together)
+                    a { class: "sup", href: SUPPORT_URL, aria_label: "Support",
+                        onclick: move |e| { e.prevent_default(); platform::open_url(SUPPORT_URL); },
+                        svg { class: "ic", view_box: "0 0 24 24", path { d: I_SUPPORT } }
+                        span { "Support" }
                     }
                 }
                 div { class: "ver rise", style: "--d:4", "X VPN v{engine::current_version()}" }

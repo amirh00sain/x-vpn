@@ -213,39 +213,53 @@ impl Kind {
     }
 }
 
-/// The Aether transport the Connect button uses. Tapping Connect with type Aether flips it (WireGuard ↔ MASQUE)
-/// and connects right away with the existing automatic settings (saved scan endpoints, registration, tuning).
+/// Which transports the Aether type may use. Chosen explicitly on Home (a three-way selector next to the Connect
+/// button); Connect itself never changes it.
+///   * `Auto`: WireGuard, MASQUE h3 and MASQUE h2 are tried side by side, then the tuned setups.
+///   * `Wg`: WireGuard only (plain, then obfuscated).
+///   * `Masque`: MASQUE only; h3 and h2 (plain, fragmenting, other SNI, ECH, through Psiphon) are tried side by side.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum AetherProto {
     #[default]
+    Auto,
     Wg,
     Masque,
 }
 
 impl AetherProto {
+    pub const ALL: [AetherProto; 3] = [AetherProto::Auto, AetherProto::Wg, AetherProto::Masque];
+
     pub fn name(self) -> &'static str {
         match self {
+            AetherProto::Auto => "Auto",
             AetherProto::Wg => "WireGuard",
             AetherProto::Masque => "MASQUE",
         }
     }
 
-    pub fn other(self) -> AetherProto {
+    pub fn blurb(self) -> &'static str {
         match self {
-            AetherProto::Wg => AetherProto::Masque,
-            AetherProto::Masque => AetherProto::Wg,
+            AetherProto::Auto => "WireGuard, MASQUE h3 and h2 are tested together; the first that works wins",
+            AetherProto::Wg => "WireGuard only (plain, then obfuscated)",
+            AetherProto::Masque => "MASQUE only: h3 and h2 are tested together",
         }
     }
 
-    fn code(self) -> u8 {
+    fn code(self) -> &'static str {
         match self {
-            AetherProto::Wg => 0,
-            AetherProto::Masque => 1,
+            AetherProto::Auto => "a",
+            AetherProto::Wg => "w",
+            AetherProto::Masque => "m",
         }
     }
 
+    /// Old versions saved 0 / 1 (the last Connect-tap flip, not a deliberate choice): those become Auto.
     fn from_code(s: &str) -> AetherProto {
-        if s == "1" { AetherProto::Masque } else { AetherProto::Wg }
+        match s {
+            "w" => AetherProto::Wg,
+            "m" => AetherProto::Masque,
+            _ => AetherProto::Auto,
+        }
     }
 }
 
@@ -261,8 +275,10 @@ pub struct Prefs {
     pub share_lan: bool,
     /// Scan tab on: Tor connects through the bridge the last scan saved instead of searching by itself.
     pub scanner: bool,
-    /// Aether transport chosen by the last Connect tap; the next tap switches to the other one.
+    /// Aether transports allowed (Auto / WireGuard / MASQUE), set by the selector on Home.
     pub aether_proto: AetherProto,
+    /// Settings → Log: adds the Log tab (left of Home).
+    pub log: bool,
 }
 
 impl Default for Prefs {
@@ -276,6 +292,7 @@ impl Default for Prefs {
             share_lan: false,
             scanner: false,
             aether_proto: AetherProto::default(),
+            log: false,
         }
     }
 }
@@ -283,7 +300,7 @@ impl Default for Prefs {
 impl Prefs {
     pub fn encode(&self) -> String {
         format!(
-            "{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{}",
             self.tun as u8,
             self.bypass_ir as u8,
             self.auto_connect as u8,
@@ -291,14 +308,15 @@ impl Prefs {
             self.kill_switch as u8,
             self.share_lan as u8,
             self.scanner as u8,
-            self.aether_proto.code()
+            self.aether_proto.code(),
+            self.log as u8
         )
     }
 
     /// Accepts the old 3/5/6/7-field formats too (saved by earlier versions).
     pub fn decode(s: &str) -> Option<Self> {
         let v: Vec<&str> = s.trim().split(',').collect();
-        if !matches!(v.len(), 3 | 5 | 6 | 7 | 8) {
+        if !matches!(v.len(), 3 | 5 | 6 | 7 | 8 | 9) {
             return None;
         }
         let b = |x: &str| x == "1";
@@ -315,6 +333,9 @@ impl Prefs {
         }
         if v.len() >= 8 {
             p.aether_proto = AetherProto::from_code(v[7]);
+        }
+        if v.len() >= 9 {
+            p.log = b(v[8]);
         }
         // Android is always VpnService; on desktop the TUN mode is gone, so an old saved "on" is ignored.
         p.tun = cfg!(target_os = "android");
@@ -423,6 +444,7 @@ static JOB: std::sync::Mutex<Option<tokio::task::AbortHandle>> = std::sync::Mute
 static CANCELLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub async fn connect(prefs: Prefs, say: &dyn Fn(String)) -> Result<String, String> {
+    crate::applog::info("connect", format!("Connecting · {}", prefs.kind.name()));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let mut job = rt().spawn(async move {
         imp::connect(prefs, &move |s: String| {
@@ -437,7 +459,10 @@ pub async fn connect(prefs: Prefs, say: &dyn Fn(String)) -> Result<String, Strin
     loop {
         tokio::select! {
             m = rx.recv(), if open => match m {
-                Some(m) => say(m),
+                Some(m) => {
+                    crate::applog::progress("connect", &m);
+                    say(m)
+                },
                 None => open = false,
             },
             r = &mut job => {
@@ -449,6 +474,11 @@ pub async fn connect(prefs: Prefs, say: &dyn Fn(String)) -> Result<String, Strin
                     Err(e) if e.is_cancelled() => Err(CANCELLED.to_string()),
                     Err(e) => Err(format!("Internal error: {e}")),
                 };
+                match &out {
+                    Ok(note) => crate::applog::ok("connect", format!("Connected · {note}")),
+                    Err(e) if e == CANCELLED => crate::applog::info("connect", "Cancelled"),
+                    Err(e) => crate::applog::error("connect", e),
+                }
                 if out.is_ok() {
                     aether_after_connect();
                 }
@@ -480,7 +510,9 @@ pub async fn cancel() {
 }
 
 pub async fn disconnect() {
+    crate::applog::info("connect", "Disconnecting");
     let _ = rt().spawn(imp::disconnect()).await;
+    crate::applog::info("connect", "Disconnected");
 }
 
 /// The app's own data folder (%APPDATA%/x-vpn, ~/.config/x-vpn, ...): the single-instance control file lives here.
@@ -588,7 +620,10 @@ pub async fn update_install(rel: Release, say: &dyn Fn(String)) -> Result<String
     loop {
         tokio::select! {
             m = rx.recv(), if open => match m {
-                Some(m) => say(m),
+                Some(m) => {
+                    crate::applog::progress("update", &m);
+                    say(m)
+                },
                 None => open = false,
             },
             r = &mut job => {
@@ -644,18 +679,27 @@ pub async fn scan(say: &dyn Fn(String)) -> Result<ScanSummary, String> {
     loop {
         tokio::select! {
             m = rx.recv(), if open => match m {
-                Some(m) => say(m),
+                Some(m) => {
+                    crate::applog::progress("scan", &m);
+                    say(m)
+                },
                 None => open = false,
             },
             r = &mut job => {
                 if let Ok(mut g) = SCAN_JOB.lock() {
                     g.take();
                 }
-                return match r {
+                let out = match r {
                     Ok(res) => res,
                     Err(e) if e.is_cancelled() => Err(CANCELLED.to_string()),
                     Err(e) => Err(format!("Internal error: {e}")),
                 };
+                match &out {
+                    Err(e) if e == CANCELLED => crate::applog::info("scan", "Scan cancelled"),
+                    Err(e) => crate::applog::error("scan", e),
+                    Ok(_) => crate::applog::ok("scan", "Scan finished"),
+                }
+                return out;
             }
         }
     }
@@ -938,18 +982,27 @@ pub async fn scan_aether(which: AScan, say: &dyn Fn(String)) -> Result<(ScanBest
     loop {
         tokio::select! {
             m = rx.recv(), if open => match m {
-                Some(m) => say(m),
+                Some(m) => {
+                    crate::applog::progress("scan", &m);
+                    say(m)
+                },
                 None => open = false,
             },
             r = &mut job => {
                 if let Ok(mut g) = SCAN_JOB.lock() {
                     g.take();
                 }
-                return match r {
+                let out = match r {
                     Ok(res) => res,
                     Err(e) if e.is_cancelled() => Err(CANCELLED.to_string()),
                     Err(e) => Err(format!("Internal error: {e}")),
                 };
+                match &out {
+                    Err(e) if e == CANCELLED => crate::applog::info("scan", "Scan cancelled"),
+                    Err(e) => crate::applog::error("scan", e),
+                    Ok(_) => crate::applog::ok("scan", "Scan finished"),
+                }
+                return out;
             }
         }
     }

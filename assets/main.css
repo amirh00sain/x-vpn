@@ -65,6 +65,10 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 .st small{display:block;margin-top:6px;color:var(--mut);font-size:15px}
 .st small.err{color:var(--red)}
 .st small.hint{margin-top:4px;font-size:13px;opacity:.7}
+.amode{display:flex;gap:4px;padding:4px;margin:16px auto 6px;width:min(300px,100%);border-radius:14px;background:var(--card);border:1px solid var(--line)}
+.amode button{flex:1;padding:8px 0;font-size:14px;font-weight:600;color:var(--mut);border-radius:11px;transition:background .25s,color .25s}
+.amode button.on{color:var(--fg);background:rgba(var(--ov),.12)}
+.amode.dis{opacity:.5;pointer-events:none}
 .ldot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--green);margin-right:8px;vertical-align:1px;animation:ldp 2.2s ease-in-out 2}
 @keyframes ldp{50%{transform:scale(.7);opacity:.55}}
 
@@ -82,11 +86,14 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 .sw.on{background:var(--green)}.sw.on i{transform:translateX(20px)}
 .li:active .sw i{width:33px}.li:active .sw.on i{transform:translateX(14px)}
 
-.slinks{display:flex;gap:8px;margin:22px 16px 0}
+.slinks{display:flex;flex-wrap:wrap;gap:8px;margin:22px 16px 0}
 .slinks a{flex:1;height:44px;border-radius:14px;display:grid;place-items:center;color:var(--fg);background:rgba(var(--ov),.09);
   transition:transform .35s cubic-bezier(.3,1.5,.5,1),background-color .3s}
 .slinks a .ic{width:22px;height:22px}
 .slinks a:active{transform:scale(.92)}
+.slinks a.sup{flex:1 1 100%;grid-auto-flow:column;gap:10px;justify-content:center;align-content:center;font-size:15px;font-weight:600;
+  color:var(--acc);background:rgba(var(--ov),.09)}
+.slinks a.sup .ic{width:22px;height:22px}
 .slinks a:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 
 /* ---------------- Update button (top right, only while a newer release exists) ---------------- */
@@ -119,6 +126,7 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 .tabs button:active{transform:scale(.92)}
 .tabs .ic{width:25px;height:25px}
 .tabs.t3 .hl{width:calc(33.3333% - 2.667px)}
+.tabs.t4 .hl{width:calc(25% - 2px)}
 
 @media(min-width:700px){
   .tabs{left:50%;right:auto;width:440px;margin-left:-220px}
@@ -283,4 +291,54 @@ button{transition:transform .5s var(--bounce),background-color .3s,opacity .3s}
   .screen{transition:opacity .2s linear,visibility 0s linear .2s;transform:none}
   .screen.on{transition-delay:0s}
   .glow{transition:opacity .3s linear}
+}
+
+
+/* ---------------- Log tab ---------------- */
+.logv{position:absolute;inset:0;display:flex;flex-direction:column;width:100%;max-width:520px;margin:0 auto;padding:68px 0 86px}
+.loghd{display:flex;align-items:baseline;justify-content:space-between;padding-right:18px}
+.loghd h1{margin-bottom:10px}
+.logn{color:var(--mut);font-size:13px;font-variant-numeric:tabular-nums}
+.logbar{display:flex;gap:8px;margin:0 16px 10px}
+.logsearch{flex:1;min-width:0;display:flex;align-items:center;gap:8px;padding:0 12px;height:40px;border-radius:12px;background:var(--card);border:1px solid var(--line);color:var(--mut)}
+.logsearch .ic{width:18px;height:18px;flex:none}
+.logsearch input{flex:1;min-width:0;height:100%;background:none;border:0;outline:0;color:var(--fg);font:inherit;font-size:15px}
+.logsearch:focus-within{border-color:var(--acc)}
+.logbtn{flex:none;width:40px;height:40px;border-radius:12px;display:grid;place-items:center;background:var(--card);border:1px solid var(--line);color:var(--fg);transition:transform .3s var(--spring),background-color .2s,color .2s}
+.logbtn .ic{width:20px;height:20px}
+.logbtn:active{transform:scale(.92)}
+.logbtn.on{color:var(--acc);border-color:var(--acc)}
+.logchips{display:flex;gap:8px;margin:0 16px 10px}
+.logchips button{padding:6px 12px;border-radius:999px;font-size:13px;font-weight:600;color:var(--mut);background:var(--card);border:1px solid var(--line);transition:background-color .2s,color .2s,border-color .2s}
+.logchips button b{margin-left:4px;font-weight:700;font-variant-numeric:tabular-nums;opacity:.8}
+.logchips button.on{color:var(--fg);background:rgba(var(--ov),.12)}
+.logchips button.w.on{color:#ffb020;border-color:#ffb020}
+.logchips button.e.on{color:var(--red);border-color:var(--red)}
+.logl{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;margin:0 16px;padding:6px 0;border-radius:16px;background:var(--card);border:1px solid var(--line);
+  font-family:ui-monospace,"SF Mono","JetBrains Mono","Cascadia Mono",Menlo,Consolas,monospace;font-size:12.5px;line-height:1.45;scrollbar-width:thin;overscroll-behavior-y:contain}
+.lr{display:flex;align-items:flex-start;gap:8px;padding:4px 12px;border-left:3px solid transparent}
+.lr:hover{background:var(--hov)}
+.lr.w{border-left-color:#ffb020;background:rgba(255,176,32,.07)}
+.lr.e{border-left-color:var(--red);background:rgba(250,45,72,.09)}
+.lt{flex:none;color:var(--mut);font-variant-numeric:tabular-nums}
+.ld{flex:none;width:7px;height:7px;border-radius:50%;margin-top:6px;background:var(--mut)}
+.lr.o .ld{background:var(--green)}.lr.w .ld{background:#ffb020}.lr.e .ld{background:var(--red)}
+.lm{min-width:0;flex:1;overflow-wrap:anywhere;white-space:pre-wrap;color:var(--fg)}
+.lr.e .lm{color:var(--red)}
+.ls{display:inline-block;margin-right:7px;padding:0 6px;border-radius:6px;font-size:11px;font-weight:600;color:var(--mut);background:rgba(var(--ov),.1)}
+.logempty{height:100%;min-height:220px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;text-align:center;color:var(--mut);font-family:-apple-system,"SF Pro Text","Inter","Segoe UI",system-ui,sans-serif}
+.logempty .ic{width:34px;height:34px;opacity:.6;margin-bottom:6px}
+.logempty b{color:var(--fg);font-size:16px}
+.logempty small{font-size:14px}
+
+
+/* ---------------- Type menu: compact on phones, scrolls instead of growing past the screen ---------------- */
+.gmenu{max-height:min(62vh,440px);overflow-y:auto;scrollbar-width:none}
+.gmenu::-webkit-scrollbar{display:none}
+@media(max-width:699px){
+  .gmenu{padding:4px;border-radius:16px;top:calc(100% + 6px)}
+  .gopt{gap:8px;padding:7px 10px;border-radius:11px}
+  .gopt .t b{font-size:14.5px}
+  .gopt .t small{margin-top:1px;font-size:11.5px;line-height:1.25;display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden}
+  .gopt .tick{width:17px;height:17px}
 }

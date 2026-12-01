@@ -182,8 +182,14 @@ pub async fn rank(
     ok
 }
 
-/// Full scan for the Scan tab: tests EVERY candidate (no early stop), reports progress through `say`, and returns
-/// all bridges that completed the handshake, fastest first. Stops after `hard` (whatever has answered by then counts).
+/// Full scan for the Scan tab: tests candidates in parallel, reports progress through `say`, and returns the bridges
+/// that completed the handshake, fastest first. The fastest answers arrive first, so the scan ends early: once
+/// `ENOUGH` bridges answered and `QUIET` passed since the first answer, or at `PLENTY` answers. Otherwise it runs
+/// until every candidate is done or `hard` is reached (whatever has answered by then counts).
+const ENOUGH: usize = 12;
+const PLENTY: usize = 80;
+const QUIET: Duration = Duration::from_secs(6);
+
 pub async fn scan(
     lyrebird: &Path,
     state: &Path,
@@ -214,20 +220,27 @@ pub async fn scan(
     let deadline = Instant::now() + hard;
     let mut done = 0usize;
     let mut ok: Vec<(Bridge, Duration)> = Vec::new();
+    let mut first: Option<Instant> = None;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
         }
-        match timeout(left, set.join_next()).await {
+        if ok.len() >= PLENTY || (ok.len() >= ENOUGH && first.is_some_and(|f| f.elapsed() >= QUIET)) {
+            break;
+        }
+        // wake up every 500 ms so the early-stop rule above is checked even while nothing finishes
+        match timeout(left.min(Duration::from_millis(500)), set.join_next()).await {
             Ok(Some(Ok((b, d)))) => {
                 done += 1;
                 if let Some(d) = d {
                     ok.push((b, d));
+                    first.get_or_insert_with(Instant::now);
                 }
             }
             Ok(Some(Err(_))) => done += 1,
-            Ok(None) | Err(_) => break,
+            Ok(None) => break,
+            Err(_) => continue,
         }
         if done % 8 == 0 || done == total {
             say(format!("Testing bridges… {done}/{total} · {} answered", ok.len()));

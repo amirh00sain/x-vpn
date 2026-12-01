@@ -7,7 +7,7 @@
 //! Saved in `aether/endpoints.txt` as `<kind>\t<ms>\t<ip:port>` (kind = h3 | h2 | wg). Type "Aether" pins them
 //! when the scanner is on.
 
-use super::{base_config, bins, cancel_prepare, command, dir, e, free_port, has_masque, has_wg, register, NOT_REGISTERED};
+use super::{bins, cancel_prepare, command, dir, e, free_port, has_masque, has_wg, register, CfgDir, NOT_REGISTERED};
 use crate::engine::{session::ScanBest, store::Store, Say};
 use std::time::{Duration, Instant};
 use tokio::{
@@ -156,8 +156,10 @@ fn forward<R: AsyncRead + Unpin + Send + 'static>(r: R, tx: tokio::sync::mpsc::U
 async fn scan_one(store: &Store, kind: Kind, limit: Duration, say: Say<'_>) -> Result<Vec<Found>, String> {
     let bins = bins(store).await?;
     let port = free_port()?;
+    // own copy of the config: the h3 and h2 scans run at the same time
+    let cfgd = CfgDir::new(store)?;
     let mut env = vec![
-        e("AETHER_CONFIG", base_config(store)),
+        e("AETHER_CONFIG", cfgd.config()),
         e("AETHER_SOCKS", format!("127.0.0.1:{port}")),
         e("AETHER_IP", "4"),
         e("AETHER_SCAN", "balanced"),
@@ -183,7 +185,8 @@ async fn scan_one(store: &Store, kind: Kind, limit: Duration, say: Say<'_>) -> R
     drop(tx);
 
     say(format!("{} · scanning…", kind.label()));
-    let end = Instant::now() + limit;
+    let mut end = Instant::now() + limit;
+    let mut capped = false;
     let mut found: Vec<Found> = Vec::new();
     let mut last_line = String::new();
     loop {
@@ -199,6 +202,11 @@ async fn scan_one(store: &Store, kind: Kind, limit: Duration, say: Say<'_>) -> R
                         None => found.push(Found { addr, ms }),
                     }
                     say(format!("{} · {} answered", kind.label(), found.len()));
+                    // three are saved: once three answered, a short grace for faster ones, then stop (not 55 s)
+                    if found.len() >= 3 && !capped {
+                        capped = true;
+                        end = end.min(Instant::now() + Duration::from_secs(4));
+                    }
                     if is_final(&l) {
                         break;
                     }
@@ -240,8 +248,19 @@ pub async fn scan(which: Which, say: Say<'_>) -> Result<(ScanBest, String), Stri
     let mut best: Option<(Kind, Found)> = None;
     let mut notes: Vec<String> = Vec::new();
     let mut last_err = String::from("nothing answered");
-    for &k in kinds {
-        match scan_one(&store, k, Duration::from_secs(55), say).await {
+    // MASQUE's h3 (QUIC) and h2 (TCP) scans run side by side: which of the two a network lets through is what
+    // differs, and both are needed, so they no longer wait for each other.
+    let results: Vec<(Kind, Result<Vec<Found>, String>)> = if kinds.len() == 2 {
+        let (a, b) = tokio::join!(
+            scan_one(&store, kinds[0], Duration::from_secs(55), say),
+            scan_one(&store, kinds[1], Duration::from_secs(55), say)
+        );
+        vec![(kinds[0], a), (kinds[1], b)]
+    } else {
+        vec![(kinds[0], scan_one(&store, kinds[0], Duration::from_secs(55), say).await)]
+    };
+    for (k, r) in results {
+        match r {
             Ok(list) => {
                 notes.push(format!("{} {}", k.key(), list.len()));
                 if best.as_ref().map_or(true, |(_, b)| list[0].ms < b.ms) {
