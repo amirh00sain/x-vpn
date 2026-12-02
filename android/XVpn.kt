@@ -25,6 +25,7 @@ object XVpn {
     @Volatile private var permission = 0          // 0 = pending, 1 = granted, -1 = denied
     @Volatile private var pfd: ParcelFileDescriptor? = null
     @Volatile private var lastError = ""
+    @Volatile private var caState = 0             // 0 = never asked, 1 = installer shown, -1 = cancelled
 
     @JvmStatic fun needsPermission(ctx: Context): Boolean = VpnService.prepare(ctx) != null
 
@@ -35,6 +36,28 @@ object XVpn {
     }
 
     @JvmStatic fun permissionState(): Int = permission
+
+    /**
+     * Opens Android's own "Install certificate" dialog for the MITM CA. No root:
+     * the user grants it in system UI. The CA lands in the *user* trust store —
+     * apps that opt into user CAs (and browsers) then accept our leaf certificates.
+     */
+    @JvmStatic fun installCa(ctx: Context, name: String, der: ByteArray) {
+        caState = 0
+        try {
+            val i = Intent(ctx, CaInstallActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            i.putExtra("name", name)
+            i.putExtra("der", der)
+            ctx.startActivity(i)
+        } catch (e: Exception) {
+            // e.g. no CertInstaller app on this ROM, or (should no longer happen) the activity
+            // missing from the manifest. Report cleanly instead of throwing across the JNI boundary.
+            lastError = e.message ?: e.toString()
+            caState = -1
+        }
+    }
+
+    @JvmStatic fun caInstallState(): Int = caState
 
     @JvmStatic fun start(ctx: Context) {
         lastError = ""
@@ -171,6 +194,7 @@ object XVpn {
     internal fun setFxaResult(r: String) { fxaResult = r }
     internal fun setFxaClosed() { if (fxaResult.isEmpty()) fxaClosed = true }
 
+    internal fun setCaState(v: Int) { caState = v }
     internal fun setPermission(ok: Boolean) { permission = if (ok) 1 else -1 }
     internal fun setFd(p: ParcelFileDescriptor?) { pfd = p }
     internal fun setError(e: String) { lastError = e }
@@ -231,6 +255,38 @@ class VpnPermissionActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         XVpn.setPermission(resultCode == RESULT_OK)
+        finish()
+    }
+}
+
+/**
+ * Hands the CA to KeyChain's install intent. This is the documented, no-root way
+ * to install a user CA: Android shows the "Install certificate" screen and the
+ * user confirms. On Android 7+ apps must still opt into user CAs in their own
+ * network security config — X VPN falls back to a plain tunnel for the rest.
+ */
+class CaInstallActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val name = intent.getStringExtra("name") ?: "X-VPN MITM CA"
+        val der = intent.getByteArrayExtra("der")
+        try {
+            val i = android.security.KeyChain.createInstallIntent()
+            i.putExtra(android.security.KeyChain.EXTRA_NAME, name)
+            // KeyChain.EXTRA_X509 was removed from newer public SDKs; the key the
+            // system installer reads is the literal "x509" (same value as the old constant).
+            if (der != null) i.putExtra("x509", der)
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivityForResult(i, 2)
+        } catch (e: Exception) {
+            XVpn.setCaState(-1)
+            finish()
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        XVpn.setCaState(if (resultCode == RESULT_OK) 1 else -1)
         finish()
     }
 }

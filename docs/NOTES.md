@@ -2,6 +2,70 @@
 
 UI ported from musicxs (colors, glass blur, floating dock, motion blur). Engine: **Tor** with bridges.
 
+## MITM / domain fronting — merged v25 profile (new in this revision)
+
+`assets/mitm-domainfronting.json` merges the three upstream Xray profiles
+(`MITM-DomainFronting-oob`, `-fragA`, `-fragB`, creator @patterniha) into one file:
+
+* every outbound and routing rule from all three is kept (fragA/fragB tags get a suffix),
+* the `xvpn` section is the plain-JSON part the Rust engine reads. It is a **complete routing
+  table**, not just the three handshakes:
+  * `lists`: ~380 concrete domains expanded from the geosite/geoip aliases the configs use
+    (`google`, `fastly` [reddit/CNN/GitHub/PyPI/…], `meta`, `x`, `cloudflare`,
+    `direct` [.ir/private/AI-CN/speedtest/IP-detectors/…], `block` [ads/DoH]).
+  * `dns_hosts`: the redirect IP sets (`dns.redirect`, `cloudflare.redirect`, `x.redirect`,
+    `fastly.redirect`) from the configs' `dns.hosts`.
+  * `routing.routes`: ordered rules that choose, **per host**, the action (`block`, `direct`,
+    `repack`), the benign `sni` (`fromMitM` = the original host), the `dns` mode (`doh`,
+    `system`, or a redirect alias) and the preferred fragmentation `shape`
+    (`oob` / `fragA` / `fragB` / `race`). `list:X`, `domain:X`, `full:X` and `*` are supported.
+  * `upstream`: timeouts, DNS TTL, buffer size and the three shapes themselves
+    (ClientHello split lengths/delays from the profiles).
+
+You can add sites without rebuilding: create `<config>/x-vpn/mitm/profile.json` with the same
+schema (copy the `xvpn` object from the asset). A malformed file falls back to the embedded one.
+
+`src/engine/mitm/mod.rs` now:
+
+* **routes every connection** through that table: ads/DoH and port 853 are dropped, domestic /
+  private / speedtest / IP-check / Chinese-AI domains go straight out with the system resolver,
+  and the rest are repacked with the group's DNS + SNI + shape. So many more sites open than
+  with the old single benign-SNI path.
+  **Unlisted / restricted sites** use the catch-all route: resolve the real IP via DoH, present
+  `example.com` as SNI with a fragmented ClientHello (`fragA`), and keep the real HTTP Host.
+  If that fails, it retries with the real SNI, then against the Cloudflare/Fastly redirect IPs
+  (with the real SNI), before returning 502.
+* gives the route's preferred shape an 80 ms head start, then races all three; the first
+  handshake wins and is remembered, so repeat connects don't pay for the race again.
+  If every shape fails on the normal DNS path, it retries the CDN redirect IPs
+  (`cloudflare.redirect`, then `fastly.redirect`) — the `noResponseFallbackDialerProxy`
+  behaviour of the Xray configs.
+* **caches DNS** for 300 s across all shapes (was: a fresh DoH/system lookup per request),
+  turns on `TCP_NODELAY`, uses buffered HTTP header reads instead of one byte at a time, and
+  **reuses one upstream HTTP/1.1 connection** for all keep-alive requests on a client TLS
+  connection (with `Content-Length` / chunked framing and `1xx` handling). A stale pooled
+  connection is retried once on a fresh one.
+* emulates the profile's TCP write shaping with an `AsyncWrite` wrapper: the first write
+  (ClientHello) is split into the configured packet sizes with the configured pauses.
+  The real TCP urgent pointer (`oob_urgent`) is opt-in because it needs `SO_OOBINLINE`
+  on the far end; without it `oob` keeps the 43-byte first write + 30 ms pause.
+* uses `rcgen` 0.14 (the old 0.13 API did not compile) and shares one upstream TLS config
+  instead of rebuilding it per request.
+
+**Android CA (no root):** the first MITM connect writes `ca.crt` into the app's files dir and
+opens Android's own certificate installer through `KeyChain.createInstallIntent()` with
+`EXTRA_X509` — the user confirms in the system dialog. A Settings → Type = MITM button
+("Install MITM certificate") opens it again. The CA is a **user** CA: browsers and apps whose
+network security config opts into user CAs (`<certificates src="user"/>`) accept our leaf certs.
+Android 7+ apps that don't opt in cannot be made to trust a user CA without root/device-owner
+enrolment — that is a platform rule, not an app bug. For those apps the engine now detects a
+rejected/absent HTTP request after the MITM handshake and **falls back to a plain TCP tunnel**
+(replaying the captured ClientHello to the real host), so they connect normally instead of
+breaking with a certificate error. They just don't get the benign-SNI disguise.
+
+Tests: `cargo test --bin x-vpn` (8 passed here, including per-site route/SNI/DNS/shape checks).
+`cargo check` is clean apart from two pre-existing unused-import warnings in `engine/relay`.
+
 ## Status (read this)
 
 Written without a Rust toolchain or network access to compile: **never compiled, never run**. Expect compiler

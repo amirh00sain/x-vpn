@@ -213,6 +213,14 @@ h2{font-size:21px;font-weight:700;margin:26px 16px 12px;letter-spacing:-.2px}
 .addrow{display:flex;gap:8px;margin-top:10px}
 .addrow input{flex:1;min-width:0;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:rgba(var(--ov),.06);color:var(--fg);font:inherit;font-size:15px;outline:0}
 .addrow input:focus{border-color:var(--green)}
+
+/* "Get a ... token" link: deliberately not .nwarn (used for hints/errors right next to it) so it reads as a
+   tappable action, not more status text. */
+.tlink{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:10px;padding:9px 12px;
+  border-radius:12px;border:1px solid var(--line);background:rgba(var(--ov),.04);color:var(--acc);font-size:14px;font-weight:600}
+.tlink:active{background:rgba(var(--ov),.09)}
+.tlink .chev{flex:none}
+.pen{width:15px;height:15px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .add{padding:0 16px;border-radius:12px;background:var(--green);color:var(--onacc);font-weight:700}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 .chip2{padding:6px 10px;border-radius:999px;background:rgba(var(--ov),.08);font-size:13px}

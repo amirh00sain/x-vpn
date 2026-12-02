@@ -1285,22 +1285,8 @@ fn SettingsTab() -> Element {
                 }
                 if p.kind == Kind::Psiphon { PsiphonBox {} }
                 if p.kind == Kind::Firefox { FirefoxBox {} }
+                if p.kind == Kind::Mitm { CaBox {} }
                 AdvancedBox {}
-                div { class: "grp rise", style: "--d:2",
-                    Row { title: "Bypass .ir sites", sub: "Iranian websites connect directly (system proxy mode only)", on: p.bypass_ir,
-                        onclick: move |_| { let mut n = prefs(); n.bypass_ir = !n.bypass_ir; prefs.set(n); save(n); } }
-                    Row { title: "Connect via Tor", sub: "If Opera, VeePN, Firefox or Psiphon can't connect directly, start Tor to reach them (Psiphon then runs through Tor)", on: p.tor_fallback,
-                        onclick: move |_| { let mut n = prefs(); n.tor_fallback = !n.tor_fallback; prefs.set(n); save(n); } }
-                    if p.relay != engine::relay::Mode::Mine {
-                        small { class: "nwarn", "You don't need this with a relay: the relay already carries the app to the servers, so it was turned off for you. You can still turn it on." }
-                    }
-                    Row { title: "Turn on scanner", sub: "Adds a Scan tab (WireGuard, MASQUE, Tor) that finds and saves the fastest endpoint. Connect (Tor, Aether) then uses it", on: p.scanner,
-                        onclick: move |_| { let mut n = prefs(); n.scanner = !n.scanner; prefs.set(n); save(n); } }
-                    Row { title: "Log", sub: "Adds a Log tab (left of Home) that shows what the app is doing: connect steps, scans, errors", on: p.log,
-                        onclick: move |_| { let mut n = prefs(); n.log = !n.log; prefs.set(n); save(n); } }
-                    Row { title: "Connect on launch", sub: "Start the VPN when the app opens", on: p.auto_connect,
-                        onclick: move |_| { let mut n = prefs(); n.auto_connect = !n.auto_connect; prefs.set(n); save(n); } }
-                }
                 div { class: "slinks rise", style: "--d:3",
                     a { class: "tg", href: TG_URL, aria_label: "Telegram",
                         onclick: move |e| { e.prevent_default(); platform::open_url(TG_URL); },
@@ -1418,6 +1404,29 @@ fn pill(ok: bool, busy: bool) -> &'static str {
         (true, _) => "pill ok",
         (false, true) => "pill bad busy",
         (false, false) => "pill bad",
+    }
+}
+
+/// Settings -> MITM CA (Android). The first MITM connect opens the installer once; this button opens it again.
+/// It is a system dialog, so the user — not the app — decides to trust the certificate.
+#[component]
+fn CaBox() -> Element {
+    let mut note = use_signal(String::new);
+    rsx! {
+        div { class: "grp rise", style: "--d:2",
+            button { class: "li", title: "Install the CA with Android's own dialog (no root)",
+                onclick: move |_| {
+                    note.set(match engine::mitm_install_ca() {
+                        Ok(()) => "Android's certificate installer is opening — confirm it there.".into(),
+                        Err(e) => e,
+                    });
+                },
+                div { class: "t", b { "Install MITM certificate" }
+                    small { "Android only · user confirmation · works in apps that trust user CAs" } }
+                svg { class: "chev", view_box: "0 0 24 24", path { d: "M9 18l6-6-6-6" } }
+            }
+            if !note().is_empty() { small { class: "nwarn", "{note()}" } }
+        }
     }
 }
 
@@ -1658,10 +1667,12 @@ fn PsiphonBox() -> Element {
 }
 
 
-/// Settings -> Advanced accordion (closed by default). For now it holds **Relay**: pick where the app's traffic
-/// leaves from - My network (normal) or a relay of your own on Railway / Vercel / Cloudflare Workers. A token is
-/// all it takes: the app starts Tor, deploys the relay through it, and from then on every engine runs through it
-/// (the update check excepted). See engine/relay/.
+/// Settings -> "Relay" accordion (closed by default, was "Advanced"). Holds the relay picker - pick where the
+/// app's traffic leaves from: My network (normal) or a relay of your own on Railway / Vercel / Cloudflare
+/// Workers. A token is all it takes: the app starts Tor, deploys the relay through it, and from then on every
+/// engine runs through it (the update check excepted). See engine/relay/. Below that sit the network toggles
+/// (bypass .ir, Tor fallback, scanner, log, connect on launch) - grouped in here instead of their own
+/// always-visible block.
 #[component]
 fn AdvancedBox() -> Element {
     use engine::relay::{self, deploy, Mode};
@@ -1679,6 +1690,8 @@ fn AdvancedBox() -> Element {
     let mut cinfo = use_signal(relay::custom_info);
     let mut trash = use_signal(|| false);
     let mut after_del = use_signal(|| false);
+    let mut addr_edit = use_signal(|| false);
+    let mut addr_in = use_signal(String::new);
 
     // The deploy runs in the background; keep the steps in sync with it.
     use_future(move || async move {
@@ -1699,7 +1712,8 @@ fn AdvancedBox() -> Element {
     });
 
     let _ = ver();
-    let mode = prefs().relay;
+    let p = prefs();
+    let mode = p.relay;
     let info = relay::info(mode);
     let v = dep();
     let mine = mode == Mode::Mine;
@@ -1717,7 +1731,7 @@ fn AdvancedBox() -> Element {
     rsx! {
         div { class: if open() { "grp acc open rise" } else { "grp acc rise" }, style: "--d:2",
             button { class: "li", onclick: move |_| { let o = open(); open.set(!o); },
-                div { class: "t", b { "Advanced" } small { "{sub}" } }
+                div { class: "t", b { "Relay" } small { "{sub}" } }
                 div { class: "val", svg { class: "chev", view_box: "0 0 24 24", path { d: "M6 9l6 6 6-6" } } }
             }
             if open() {
@@ -1819,6 +1833,16 @@ fn AdvancedBox() -> Element {
                             small { class: "nwarn", style: "padding-left:0", "{mode.token_hint()}" }
                         }
                         if !v.running {
+                            // A distinct, clearly-clickable row (not the muted .nwarn style used for hints and
+                            // errors around it) so it reads as an action, not more status text - and it sits
+                            // above the input/Deploy row, in the order the user needs them: get the token,
+                            // then paste it. Stays visible even once a domain is deployed, so a new token can
+                            // still be fetched to replace one that stopped working.
+                            a { class: "tlink", href: "{mode.token_url()}",
+                                onclick: move |e| { e.prevent_default(); platform::open_url(mode.token_url()); },
+                                "Get a {mode.name()} token"
+                                svg { class: "chev", view_box: "0 0 24 24", path { d: "M9 18l6-6-6-6" } }
+                            }
                             div { class: "addrow",
                                 input { r#type: "password", placeholder: if info.has_token { "Token saved — paste a new one to replace it" } else { "Paste the token" },
                                     value: "{token}", spellcheck: false, oninput: move |e| token.set(e.value()) }
@@ -1836,8 +1860,6 @@ fn AdvancedBox() -> Element {
                                     ver.set(n + 1);
                                 }, "Deploy" }
                             }
-                            a { href: "{mode.token_url()}", onclick: move |e| { e.prevent_default(); platform::open_url(mode.token_url()); },
-                                small { class: "nwarn", style: "padding-left:0", "Get a {mode.name()} token" } }
                         }
                         if shown {
                             div { class: "rsteps",
@@ -1864,9 +1886,57 @@ fn AdvancedBox() -> Element {
                                 button { class: "add wide alt", onclick: move |_| { relay::clear_token(mode); deploy::clear_view(); dep.set(deploy::view()); let n = ver(); ver.set(n + 1); }, "Forget token" }
                             }
                         }
+                        // Lets you point the app at a custom domain you attached to this relay on the platform's
+                        // own dashboard (or a rename), without redeploying - `relay::set_domain` just overwrites
+                        // the stored address.
+                        if !info.domain.is_empty() && !v.running {
+                            if addr_edit() {
+                                div { class: "addrow",
+                                    input { r#type: "text", placeholder: "New address, e.g. my-relay.example.com", value: "{addr_in}", spellcheck: false,
+                                        oninput: move |e| addr_in.set(e.value()) }
+                                }
+                                div { class: "addrow",
+                                    button { class: "add wide", onclick: move |_| {
+                                        let a = addr_in();
+                                        if a.trim().is_empty() { err.set("Enter the new address".into()); return; }
+                                        relay::set_domain(mode, &a);
+                                        addr_in.set(String::new());
+                                        addr_edit.set(false);
+                                        err.set(String::new());
+                                        let n = ver();
+                                        ver.set(n + 1);
+                                    }, "Save" }
+                                    button { class: "add wide alt", onclick: move |_| { addr_edit.set(false); addr_in.set(String::new()); }, "Cancel" }
+                                }
+                            } else {
+                                button { class: "tlink", style: "justify-content:center;width:100%",
+                                    onclick: move |_| { addr_in.set(info.domain.clone()); addr_edit.set(true); },
+                                    svg { class: "pen", view_box: "0 0 24 24",
+                                        path { d: "M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" }
+                                        path { d: "M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4Z" }
+                                    }
+                                    "Edit address"
+                                }
+                            }
+                        }
                         if !err().is_empty() { small { class: "nwarn", style: "color:var(--red);padding-left:0", "{err}" } }
                         small { class: "nwarn", style: "padding-left:0",
                             "Only this device can use the relay (see id, at the bottom of Settings). The update check never goes through it." }
+                    }
+                    div { class: "grp", style: "margin-top:14px",
+                        Row { title: "Bypass .ir sites", sub: "Iranian websites connect directly (system proxy mode only)", on: p.bypass_ir,
+                            onclick: move |_| { let mut n = prefs(); n.bypass_ir = !n.bypass_ir; prefs.set(n); save(n); } }
+                        Row { title: "Connect via Tor", sub: "If Opera, VeePN, Firefox or Psiphon can't connect directly, start Tor to reach them (Psiphon then runs through Tor)", on: p.tor_fallback,
+                            onclick: move |_| { let mut n = prefs(); n.tor_fallback = !n.tor_fallback; prefs.set(n); save(n); } }
+                        if !mine {
+                            small { class: "nwarn", "You don't need this with a relay: the relay already carries the app to the servers, so it was turned off for you. You can still turn it on." }
+                        }
+                        Row { title: "Turn on scanner", sub: "Adds a Scan tab (WireGuard, MASQUE, Tor) that finds and saves the fastest endpoint. Connect (Tor, Aether) then uses it", on: p.scanner,
+                            onclick: move |_| { let mut n = prefs(); n.scanner = !n.scanner; prefs.set(n); save(n); } }
+                        Row { title: "Log", sub: "Adds a Log tab (left of Home) that shows what the app is doing: connect steps, scans, errors", on: p.log,
+                            onclick: move |_| { let mut n = prefs(); n.log = !n.log; prefs.set(n); save(n); } }
+                        Row { title: "Connect on launch", sub: "Start the VPN when the app opens", on: p.auto_connect,
+                            onclick: move |_| { let mut n = prefs(); n.auto_connect = !n.auto_connect; prefs.set(n); save(n); } }
                     }
                 }
             }

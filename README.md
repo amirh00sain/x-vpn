@@ -104,6 +104,7 @@ On bare compositors (Hyprland, Sway) the tray needs a bar that hosts StatusNotif
 - **Scanner** adds a Scan tab that tests Tor bridges, WireGuard endpoints and MASQUE endpoints, then saves the fastest.
 - **Log** adds a live, searchable, colour-coded log tab. It only lives in memory.
 - **Firefox sign-in** handles email codes, authenticator codes, unblock codes, confirmation links and captchas. If Fastly blocks the direct route there is a *Sign in with browser* fallback (needs `webkit2gtk-4.1` on Linux).
+- **MITM** (Type → MITM) uses the merged `assets/mitm-domainfronting.json` profile: ~380 domains in ordered routes pick, per site, DNS (DoH / system / Cloudflare-Fastly-X redirect IPs), SNI and the `oob`/`fragA`/`fragB` fragment shape; unlisted sites get a real IP via DoH, `example.com` SNI and a fragmented ClientHello (then real-SNI / CDN fallbacks); the fastest shape is remembered and connections are reused. Add sites via `<config>/x-vpn/mitm/profile.json` without rebuilding. On Android the CA is installed through the system dialog (no root); apps that don't trust user CAs fall back to a plain tunnel. See [`docs/NOTES.md`](docs/NOTES.md).
 
 ## How it fits together
 
@@ -245,7 +246,8 @@ x-vpn --quit
 - **Share on LAN** گیت‌وی محلی HTTP و SOCKS5 را برای بقیه دستگاه‌های شبکه شما باز می‌کند.
 - **Scanner** یک تب Scan اضافه می‌کند که بریج‌های Tor و اندپوینت‌های WireGuard و MASQUE را تست می‌کند و سریع‌ترین‌ها را ذخیره می‌کند.
 - **Log** یک تب لاگ زنده، قابل جستجو و رنگی اضافه می‌کند که فقط در حافظه می‌ماند.
-- **ورود به Firefox** کد ایمیل، کد احراز هویت، کد unblock، لینک تأیید و کپچا را پشتیبانی می‌کند. اگر Fastly مسیر مستقیم را ببندد، گزینه *Sign in with browser* هست (روی لینوکس به `webkit2gtk-4.1` نیاز دارد).
+- **ورود به Firefox** کد ایمیل، کد احراز هویت، کد unblock، لینک تأیید و کپچا را پشتیبانی می‑کند. اگر Fastly مسیر مستقیم را ببندد، گزینه *Sign in with browser* هست (روی لینوکس به `webkit2gtk-4.1` نیاز دارد).
+- **MITM** (Type → MITM) از پروفایل ترکیبی `assets/mitm-domainfronting.json` استفاده می‑کند: حدود ۳۸۰ دامنه در مسیرهای مرتب، برای هر سایت DNS (DoH / سیستم / IPهای ردایرکت Cloudflare‑Fastly‑X)، SNI و شکل تکه‑سازی `oob`/`fragA`/`fragB` را تعیین می‑کند؛ سایتهای خارج از لیست هم IP واقعی از DoH میگیرند، SNI آنها `example.com` میشود و ClientHelloشان تکه‑سازی میشود (سپس فالبک به SNI واقعی و IPهای CDN)؛ سریع‑ترین شکل ذخیره و اتصالات بازاستفاده می‑شوند. با `<config>/x-vpn/mitm/profile.json` می‑شود سایت‌های بیشتر اضافه کرد بدون rebuild. روی اندروید سرتیفیکیت با دیالوگ سیستم و بدون روت نصب می‑شود؛ برنامه‑هایی که CA کاربر را قبول ندارند به تونل ساده می‑روند. جزئیات در [`docs/NOTES.md`](docs/NOTES.md).
 
 ## ساختار کلی
 

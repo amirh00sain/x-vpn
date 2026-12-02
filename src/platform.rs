@@ -253,6 +253,35 @@ pub mod android {
         })
     }
 
+    /// Opens Android's system certificate installer with our MITM CA (DER).
+    /// The user confirms in the system dialog; no root and no silent install.
+    pub fn ca_install(name: &str, der: &[u8]) -> Result<(), String> {
+        with_env(|env, act| {
+            let cls = app_class(env, act)?;
+            let jname = env.new_string(name)?;
+            let arr = env.new_byte_array(der.len() as i32)?;
+            let signed: Vec<i8> = der.iter().map(|&b| b as i8).collect();
+            env.set_byte_array_region(&arr, 0, &signed)?;
+            let jarr = JObject::from(arr);
+            env.call_static_method(
+                &cls,
+                "installCa",
+                "(Landroid/content/Context;Ljava/lang/String;[B)V",
+                &[JValue::Object(act), JValue::Object(&jname), JValue::Object(&jarr)],
+            )?
+            .v()
+        })
+    }
+
+    /// 0 = never asked, 1 = installer shown, -1 = cancelled.
+    #[allow(dead_code)]
+    pub fn ca_install_state() -> Result<i32, String> {
+        with_env(|env, act| {
+            let cls = app_class(env, act)?;
+            env.call_static_method(&cls, "caInstallState", "()I", &[])?.i()
+        })
+    }
+
     /// Opens the Firefox Account sign-in WebView activity (`XVpn.fxaOpen`).
     pub fn fxa_open() -> Result<(), String> {
         with_env(|env, act| {

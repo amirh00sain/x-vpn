@@ -82,7 +82,7 @@ impl Mode {
             Mode::Mine | Mode::Custom => "",
             Mode::Railway => "Railway Account token (railway.com/account/tokens, create it with \"No workspace\")",
             Mode::Vercel => "Vercel token (vercel.com/account/settings/tokens)",
-            Mode::Worker => "Cloudflare API token from the \"Edit Cloudflare Workers\" template (dash.cloudflare.com/profile/api-tokens)",
+            Mode::Worker => "Cloudflare API token - the link below opens token creation with the right permissions already picked",
         }
     }
 
@@ -91,7 +91,11 @@ impl Mode {
             Mode::Mine | Mode::Custom => "",
             Mode::Railway => "https://railway.com/account/tokens",
             Mode::Vercel => "https://vercel.com/account/settings/tokens",
-            Mode::Worker => "https://dash.cloudflare.com/profile/api-tokens",
+            // Cloudflare's API token template URL: opens "Create Token" with the exact permissions `worker()`
+            // in deploy.rs needs already picked (Workers Scripts: Edit, Account Settings: Read) - the same set
+            // as the dashboard's own "Edit Cloudflare Workers" template, just pre-filled instead of hand-picked.
+            // See https://developers.cloudflare.com/fundamentals/api/how-to/account-owned-token-template/.
+            Mode::Worker => "https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%5D&accountId=%2A&zoneId=all&name=X%20VPN%20Relay",
         }
     }
 
@@ -239,6 +243,18 @@ pub async fn custom_add(host: String, port: u16) -> Result<String, String> {
 pub fn set_token(mode: Mode, token: &str) {
     let t = token.trim().to_string();
     cfg::update(mode, |e| e.token = t);
+}
+
+/// Settings -> Advanced -> Relay: overrides a deployed relay's address (e.g. a custom domain attached to it on
+/// the platform's own dashboard, or a Railway/Vercel/Worker rename) without redeploying. `idh` is left as-is -
+/// the relay was already deployed by this device, so `info()` keeps showing it.
+pub fn set_domain(mode: Mode, domain: &str) {
+    let d = domain.trim().to_string();
+    if d.is_empty() {
+        return;
+    }
+    cfg::update(mode, |e| e.domain = d.clone());
+    net::forget(&d);
 }
 
 pub fn clear_token(mode: Mode) {

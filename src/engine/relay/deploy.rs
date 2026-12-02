@@ -274,12 +274,20 @@ async fn run_inner(mode: Mode, say: crate::engine::Say<'_>) -> Result<String, St
     net::forget(&dep.domain);
 
     // 3. is it up? (asked through Tor, so "not up yet" is told apart from "blocked here")
+    // Railway and Vercel build and boot a container, which can take a while; a Cloudflare Worker is live the
+    // moment the PUT above returns (see `worker()`: BUILD is set "instant"), so if it still isn't answering
+    // after a short wait it's not going to - most often the workers.dev subdomain not having propagated yet,
+    // which the error message below points at, rather than something worth sitting through 150s for.
+    let verify_timeout = match mode {
+        Mode::Worker => Duration::from_secs(30),
+        _ => Duration::from_secs(150),
+    };
     set(VERIFY, StepState::Run, "waiting for the server");
     say(format!("{name} relay · waiting for {} …", dep.domain));
     let t0 = Instant::now();
     let mut seen = false;
     let mut why = String::from("no answer yet");
-    while t0.elapsed() < Duration::from_secs(150) {
+    while t0.elapsed() < verify_timeout {
         let h = [("Cache-Control", "no-cache".to_string()), ("User-Agent", "x-vpn".to_string())];
         match net::https(Some(up), &dep.domain, "GET", &format!("/{id}/check"), &h, &[]).await {
             Ok(r) if r.status == 200 && String::from_utf8_lossy(&r.body).contains(MARK) => {
@@ -294,7 +302,12 @@ async fn run_inner(mode: Mode, say: crate::engine::Say<'_>) -> Result<String, St
     }
     tor.stop_graceful().await; // Tor's only job was the deploy
     if !seen {
-        return Err(fail(VERIFY, format!("{name} deployed {}, but it never answered ({why}). Check the platform's dashboard.", dep.domain)));
+        let advice = if mode == Mode::Worker {
+            "the workers.dev subdomain can take a minute to propagate - try Deploy again shortly"
+        } else {
+            "check the platform's dashboard"
+        };
+        return Err(fail(VERIFY, format!("{name} deployed {}, but it never answered ({why}) - {advice}.", dep.domain)));
     }
 
     // 4. the real path: this device, straight to the relay (this is how every connection will reach it)

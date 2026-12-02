@@ -14,6 +14,7 @@ mod auto;
 mod bridges;
 mod bundle;
 mod meter;
+mod mitm;
 mod opera;
 mod firefox;
 mod ptprobe;
@@ -154,6 +155,8 @@ pub enum Kind {
     Psiphon,
     /// Mozilla's free built-in VPN (a Firefox Account's 50 GB/month), over Fastly's CONNECT proxies.
     Firefox,
+    /// Local TLS MITM proxy: benign SNI upstream, dynamic certs signed by a local CA.
+    Mitm,
     /// Tries every method, shows the ones that connected with ping and speed, the user picks.
     Auto,
     /// Only with a relay (Settings -> Advanced -> Relay): no engine of its own, the relay itself is the way out.
@@ -161,7 +164,9 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 8] = [Kind::Tor, Kind::Opera, Kind::Veepn, Kind::Aether, Kind::Psiphon, Kind::Firefox, Kind::Auto, Kind::Direct];
+    // Display order for the Type menu; `code()`/`from_code()` below are the persisted values and don't change
+    // when this order changes. Direct and Mitm sit between Tor and Opera.
+    pub const ALL: [Kind; 9] = [Kind::Tor, Kind::Direct, Kind::Mitm, Kind::Opera, Kind::Veepn, Kind::Aether, Kind::Psiphon, Kind::Firefox, Kind::Auto];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -171,6 +176,7 @@ impl Kind {
             Kind::Aether => "Aether",
             Kind::Psiphon => "Psiphon",
             Kind::Firefox => "Firefox",
+            Kind::Mitm => "MITM",
             Kind::Auto => "Auto",
             Kind::Direct => "Direct",
         }
@@ -184,12 +190,13 @@ impl Kind {
             Kind::Aether => "WARP: WireGuard or MASQUE, chosen for your network",
             Kind::Psiphon => "Psiphon's network: connects to its locations, domain fronting",
             Kind::Firefox => "Mozilla's free VPN: a Firefox Account, auto-picks the fastest server",
+            Kind::Mitm => "Local MITM proxy with benign SNI upstream; installs its CA automatically",
             Kind::Auto => "Tests every method, you pick by ping and speed",
             Kind::Direct => "Straight through your relay, no VPN engine in between",
         }
     }
 
-    /// Command-line / menu name (`tor`, `opera`, `veepn`, `aether`, `psiphon`, `firefox`, `auto`) to a type.
+    /// Command-line / menu name (`tor`, `opera`, `veepn`, `aether`, `psiphon`, `firefox`, `mitm`, `auto`) to a type.
     pub fn parse(s: &str) -> Option<Kind> {
         Kind::ALL.into_iter().find(|k| k.name().eq_ignore_ascii_case(s.trim()))
     }
@@ -202,6 +209,7 @@ impl Kind {
             Kind::Aether => 3,
             Kind::Psiphon => 4,
             Kind::Firefox => 6,
+            Kind::Mitm => 8,
             Kind::Auto => 5,
             Kind::Direct => 7,
         }
@@ -216,6 +224,7 @@ impl Kind {
             "5" => Kind::Auto,
             "6" => Kind::Firefox,
             "7" => Kind::Direct,
+            "8" => Kind::Mitm,
             _ => Kind::Tor,
         }
     }
@@ -374,6 +383,7 @@ pub(crate) enum Active {
     Aether(aether::Instance),
     Psiphon(aether::Instance),
     Firefox(firefox::Instance),
+    Mitm(mitm::Instance),
     /// Kind::Direct: the relay's own port is the engine port; there is nothing to run.
     Direct,
 }
@@ -387,6 +397,7 @@ impl Active {
             Active::Aether(_) => "Aether",
             Active::Psiphon(_) => "Psiphon",
             Active::Firefox(_) => "The Firefox engine",
+            Active::Mitm(_) => "The MITM engine",
             Active::Direct => "The relay",
         }
     }
@@ -398,6 +409,7 @@ impl Active {
             Active::Veepn(i) => i.alive(),
             Active::Aether(i) | Active::Psiphon(i) => i.alive(),
             Active::Firefox(i) => i.alive(),
+            Active::Mitm(i) => i.alive(),
             Active::Direct => relay::active(),
         }
     }
@@ -444,6 +456,7 @@ impl Active {
             Active::Veepn(i) => i.stop().await,
             Active::Aether(i) | Active::Psiphon(i) => i.stop().await,
             Active::Firefox(i) => i.stop().await,
+            Active::Mitm(i) => i.stop().await,
             Active::Direct => {}
         }
     }
@@ -1028,6 +1041,11 @@ pub fn firefox_sign_out() {
     firefox::sign_out(store::Store::open().root());
 }
 
+/// Opens the system CA installer again on Android (the user confirms in the system dialog).
+pub fn mitm_install_ca() -> Result<(), String> {
+    mitm::install_request(&store::Store::open())
+}
+
 pub fn psiphon_front() -> PsiphonFront {
     aether::Front::load(&store::Store::open())
 }
@@ -1204,6 +1222,20 @@ async fn launch_engine(kind: Kind, prefs: Prefs, store: &store::Store, say: Say<
             let note = format!("{} · check {} ms{}", inst.label(), ms.as_millis(), if via_tor { " · servers found via Tor" } else { "" });
             Ok(Launched { kind, active: Active::Firefox(inst), port, note, check: Check::Generic, bridge: None })
         }
+        Kind::Mitm => {
+            let inst = mitm::Instance::start(store, say).await?;
+            let port = inst.socks_port;
+            say("Checking the connection…".into());
+            let ms = match mitm::verify(port).await {
+                Ok(d) => d,
+                Err(e) => {
+                    inst.stop().await;
+                    return Err(e);
+                }
+            };
+            let note = format!("{} · check {} ms", inst.label(), ms.as_millis());
+            Ok(Launched { kind, active: Active::Mitm(inst), port, note, check: Check::Generic, bridge: None })
+        }
         Kind::Aether => {
             // already verified: the engine only counts as up once an HTTP request went through it.
             // The Connect button picked the transport; Aether's own automatic tuning stays in place.
@@ -1249,6 +1281,8 @@ mod imp {
             ["Listing the locations…", "Testing 56 servers in all locations…", "Fastest location: NL (48 ms)"]
         } else if p.kind == Kind::Firefox {
             ["Signing in to the Firefox account…", "Testing Mozilla's servers…", "Fastest: nl/ams (52 ms)"]
+        } else if p.kind == Kind::Mitm {
+            ["Preparing MITM certificate authority…", "Installing CA certificate…", "MITM proxy ready"]
         } else {
             ["Testing bridges…", "Racing transports…", "Bootstrapping… 70%"]
         };
