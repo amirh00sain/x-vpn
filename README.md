@@ -44,7 +44,7 @@ Settings → **Type**
 | **Opera** | Opera's free VPN, reimplemented in Rust. Discovers servers in every region, keeps the working ones, renews its login every 4 h. |
 | **VeePN** | The free VeePN network. Logs in as a guest, probes every free location and uses the fastest. |
 | **Aether** | Cloudflare WARP through [Aether](https://github.com/CluvexStudio/Aether), over WireGuard or MASQUE, with ECH, fragmenting and several fallback setups. |
-| **Psiphon** | Psiphon's own network via `aether --psiphon-only`, trying CDN fronting and direct shapes in parallel. |
+| **Psiphon** | Psiphon's own network via `aether --psiphon-only`, trying CDN fronting and direct shapes in parallel. If none connects, it is retried through Tor. |
 | **Firefox** | Mozilla's built-in VPN, through a Firefox Account (a built-in one is bundled; you can sign in with your own). |
 | **Auto** | Starts all of the above side by side, lists ping and speed for each, drops anything that hasn't connected in 30 s, and picks the winner. Tap any row to override. |
 
@@ -59,6 +59,25 @@ Download from [**Releases**](https://github.com/amirh00sain/x-vpn/releases/lates
 | Android | `XVPN-universal.apk` |
 
 Tor, Aether and Psiphon are packed inside, so there is nothing else to install. After that the app updates itself: when a newer release exists, a button appears in the top-right corner.
+
+**Connect via Tor** (Settings, on by default): when Opera, VeePN or Firefox can't reach their servers directly, Tor is started just long enough to fetch them, then the app connects directly. Psiphon can't work that way, so with the switch on it is retried *through* Tor, which then stays up while Psiphon runs (slower). Turn the switch off to never start Tor for these types. Auto doesn't use Psiphon's Tor fallback, because it already races a Tor of its own.
+
+## Relay (Settings → Advanced → Relay)
+
+Carries **all of the app's traffic** through a small server of your own: *My network* (default, nothing changes), *Railway*, *Vercel* or *Worker Cloudflare*.
+
+1. Pick a platform and paste its API token. The app starts Tor, deploys the relay through it, and checks it (Tor → Token → Deploy → Build → Verify).
+2. Connect as usual. A local SOCKS5 port (`engine/relay/`) tunnels every connection over WebSocket to your relay, and every engine runs through it: Tor (`Socks5Proxy`), Opera, VeePN, Firefox, Aether and Psiphon, including their server tests ("ping") and discovery. Only the update check/download stays outside.
+3. The relay answers one thing only: this device's **id** (bottom of Settings). Anything else gets a plain 404.
+
+With a relay on (anything but *My network*): **Connect via Tor** is switched off automatically (the app tells you it isn't needed; you can still turn it on) and a new type, **Direct**, appears: it uses the relay itself as the way out, with no VPN engine in between.
+
+**Custom** relay: enter the address and port of a proxy you already have. SOCKS5, SOCKS4, HTTP and HTTPS are tried side by side with a real request, and the first that works becomes the relay (password-protected proxies aren't supported yet).
+
+If the relay stops answering (three missed checks, 20 s apart, or it can't be reached at connect), the app **asks** whether to switch to My network; it never switches or redeploys by itself. **Reset all settings** (bottom of Settings) clears everything except the id.
+
+Limits: the relay is a TCP gateway, so UDP-based transports (WireGuard, MASQUE h3, Snowflake) can't use it. Vercel Functions have no real WebSocket support, so Vercel may not work or may cut connections. Tokens are stored in `relay.json` in the app folder.
+`node src/engine/relay/server/selftest.js` tests the server code locally.
 
 ## Using it
 
@@ -180,7 +199,7 @@ X VPN یک برنامه دسکتاپ و اندروید با یک دکمه بزر
 | **Opera** | VPN رایگان Opera که از نو با Rust نوشته شده. سرورهای همه مناطق را پیدا می‌کند، سالم‌ها را نگه می‌دارد و هر ۴ ساعت ورودش را تمدید می‌کند. |
 | **VeePN** | شبکه رایگان VeePN. به‌عنوان مهمان وارد می‌شود، همه لوکیشن‌های رایگان را می‌سنجد و سریع‌ترین را برمی‌دارد. |
 | **Aether** | Cloudflare WARP از طریق [Aether](https://github.com/CluvexStudio/Aether)، روی WireGuard یا MASQUE، با ECH، فرگمنت و چند حالت جایگزین. |
-| **Psiphon** | شبکه خود Psiphon با `aether --psiphon-only`؛ حالت‌های CDN-fronting و مستقیم را همزمان امتحان می‌کند. |
+| **Psiphon** | شبکه خود Psiphon با `aether --psiphon-only`؛ حالت‌های CDN-fronting و مستقیم را همزمان امتحان می‌کند. اگر هیچ‌کدام وصل نشد، از طریق Tor دوباره امتحان می‌شود. |
 | **Firefox** | VPN داخلی Mozilla از طریق حساب Firefox (یک حساب پیش‌فرض داخل برنامه هست و می‌توانید با حساب خودتان وارد شوید). |
 | **Auto** | همه موارد بالا را کنار هم اجرا می‌کند، پینگ و سرعت هرکدام را نشان می‌دهد، هر چیزی که تا ۳۰ ثانیه وصل نشود کنار می‌رود و برنده انتخاب می‌شود. با لمس هر ردیف می‌توانید دستی عوضش کنید. |
 
@@ -195,6 +214,8 @@ X VPN یک برنامه دسکتاپ و اندروید با یک دکمه بزر
 | اندروید | `XVPN-universal.apk` |
 
 Tor، Aether و Psiphon داخل فایل هستند و چیز دیگری لازم نیست نصب کنید. بعد از آن برنامه خودش آپدیت می‌شود: وقتی نسخه جدیدتری باشد، یک دکمه بالا سمت راست ظاهر می‌شود.
+
+**Connect via Tor** (تنظیمات، به‌صورت پیش‌فرض روشن): وقتی Opera، VeePN یا Firefox مستقیم به سرورهایشان نمی‌رسند، Tor فقط تا گرفتن سرورها بالا می‌آید و بعد برنامه مستقیم وصل می‌شود. Psiphon این‌طور کار نمی‌کند، پس با روشن بودن گزینه، Psiphon *از داخل* Tor دوباره امتحان می‌شود و Tor تا وقتی Psiphon هست روشن می‌ماند (کندتر). با خاموش کردن گزینه، برای این type‌ها هیچ‌وقت Tor استارت نمی‌شود. Auto از فالبک Tor برای Psiphon استفاده نمی‌کند، چون خودش یک Tor جدا دارد.
 
 ## استفاده
 

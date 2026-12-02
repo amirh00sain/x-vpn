@@ -70,7 +70,12 @@ fn pick(rel: &Release, suffixes: &[&str]) -> Option<(String, String)> {
     None
 }
 
+/// The update check and download are the one thing that never goes through the relay chain. While a relay is on,
+/// the engine's own tunnel would carry them through it, so they go out directly then.
 fn routes(socks: Option<u16>) -> Vec<Option<u16>> {
+    if super::relay::active() {
+        return vec![None];
+    }
     let mut r = Vec::new();
     if socks.is_some() {
         r.push(socks);
@@ -87,7 +92,7 @@ pub async fn check(socks: Option<u16>) -> Result<Option<Release>, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let mut last = String::from("no answer");
     for r in routes(socks) {
-        match remote::get(&url, r, Duration::from_secs(20)).await {
+        match remote::get_raw(&url, r, Duration::from_secs(20)).await {
             Ok(body) => return parse_release(&body),
             Err(e) => last = e,
         }

@@ -310,6 +310,11 @@ pub fn start(paths: &Paths, data_dir: &Path, bridge: Option<&Bridge>, backups: &
         data_dir.display(),
         std::process::id()
     );
+    // A relay chain is on: every connection Tor makes (guards, bridges, directory fetches) goes through it. Tor hands
+    // the same proxy to its pluggable transports (TOR_PT_PROXY). Snowflake is UDP/WebRTC and can't use it.
+    if let Some(p) = super::relay::port() {
+        rc.push_str(&format!("Socks5Proxy 127.0.0.1:{p}\n"));
+    }
     let mut all: Vec<Bridge> = bridge.cloned().into_iter().collect();
     if let Some(b) = bridge {
         if b.transport != "vanilla" {

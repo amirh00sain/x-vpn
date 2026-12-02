@@ -90,6 +90,12 @@ const AUTO_GRACE: Duration = Duration::from_secs(10);
 const AUTO_DEADLINE: Duration = Duration::from_secs(45);
 
 async fn one(kind: Kind, prefs: Prefs) {
+    // Auto already races a Tor of its own, and two Tors must not share a data directory:
+    // Psiphon's Tor fallback is for the Psiphon type only.
+    let mut prefs = prefs;
+    if kind == Kind::Psiphon {
+        prefs.tor_fallback = false;
+    }
     if kind == Kind::Tor {
         // wait for Opera / VeePN / Firefox (they may be using their own Tor)
         let t = Instant::now();

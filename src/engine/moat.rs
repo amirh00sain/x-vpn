@@ -43,6 +43,7 @@ fn strings(v: &Value) -> impl Iterator<Item = String> + '_ {
 /// Bridge lines for this connection's country (`settings`) followed by the current built-in list
 /// (`builtin`). `socks_port = Some(p)` sends the requests through that local Tor SOCKS5 port.
 pub async fn fetch(socks_port: Option<u16>, limit: Duration) -> Result<Vec<String>, String> {
+    let socks_port = socks_port.or_else(super::relay::port); // a relay chain carries this too
     let mut b = reqwest::Client::builder().timeout(limit);
     if let Some(p) = socks_port {
         // socks5h: let Tor resolve the name

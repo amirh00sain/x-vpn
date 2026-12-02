@@ -45,6 +45,9 @@ const API_IPS: [&str; 4] = ["162.159.137.105", "162.159.138.105", "104.24.4.6", 
 /// gives way to the other shapes quickly; the app's wait below leaves room for that deadline plus clean-up.
 const PSIPHON_READY_SECS: u64 = 60;
 const PSIPHON_WAIT_SECS: u64 = 80;
+/// The same through Tor: a cold circuit plus Psiphon's own bootstrap needs more time.
+const PSIPHON_TOR_READY_SECS: u64 = 100;
+const PSIPHON_TOR_WAIT_SECS: u64 = 120;
 
 // ---------------------------------------------------------------- files / registration state
 
@@ -238,6 +241,13 @@ fn command(bin: &Path, env: &Env, cwd: &Path) -> Command {
     }
     for (k, v) in env {
         cmd.env(k, v);
+    }
+    // A relay chain is on: Aether / Psiphon dial out through it (a variant chained behind another tunnel keeps its
+    // own parent, and that parent goes through the relay).
+    if !env.iter().any(|(k, _)| k == "AETHER_UPSTREAM") {
+        if let Some(p) = super::relay::port() {
+            cmd.env("AETHER_UPSTREAM", format!("socks5://127.0.0.1:{p}"));
+        }
     }
     cmd.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
@@ -461,11 +471,17 @@ pub struct Instance {
     chain: Vec<Proc>,
     /// This tunnel's private copy of the Aether config (removed when the tunnel goes away).
     cfg: Option<CfgDir>,
+    /// Psiphon through Tor: the Tor this Psiphon runs inside (stopped together with it).
+    tor: Option<super::tor::Instance>,
 }
 
 impl Instance {
     pub fn alive(&mut self) -> bool {
-        self.proc.alive()
+        let tor_up = match self.tor.as_mut() {
+            Some(t) => t.alive(),
+            None => true,
+        };
+        self.proc.alive() && tor_up
     }
 
     /// Short description for the UI note.
@@ -502,6 +518,9 @@ impl Instance {
         self.proc.stop().await;
         for c in self.chain {
             c.stop().await;
+        }
+        if let Some(t) = self.tor {
+            t.stop_graceful().await;
         }
     }
 }
@@ -712,7 +731,7 @@ async fn run(store: &Store, v: &Variant, port: u16, secs: u64, say: Option<Say<'
     match &v.via {
         Some(Via::Psiphon) => {
             let pp = free_port()?;
-            let env = psiphon_env(store, &bins, &Front::load(store), "auto", pp, None)?;
+            let env = psiphon_env(store, &bins, &Front::load(store), "auto", pp, None, PSIPHON_READY_SECS)?;
             let mut p = Proc::spawn(store, &bins.aether, &env, pp)?;
             if let Err(x) = wait_ready(&mut p, Duration::from_secs(secs), None, "Psiphon").await {
                 p.dump_named(store, "Psiphon");
@@ -745,7 +764,7 @@ async fn run(store: &Store, v: &Variant, port: u16, secs: u64, say: Option<Say<'
         }
     };
     let pinned = v.peer.as_deref().and_then(|s| s.parse::<SocketAddr>().ok()).map(|a| a.ip());
-    Ok(Instance { socks_port: port, proc: p, name: v.name.clone(), ping_ms: ping.as_millis() as u64, pinned, chain, cfg: Some(cfgd) })
+    Ok(Instance { socks_port: port, proc: p, name: v.name.clone(), ping_ms: ping.as_millis() as u64, pinned, chain, cfg: Some(cfgd), tor: None })
 }
 
 /// A chained setup needs two Aether processes (the carrier and the tunnel inside it).
@@ -884,24 +903,46 @@ impl Instance {
     /// Settings go to Psiphon's CDN scan; if the automatic attempt fails and entries exist, a second attempt
     /// uses fronted meek only.
     pub async fn start_psiphon(store: &Store, say: Say<'_>) -> Result<Instance, String> {
+        Self::start_psiphon_inner(store, say, None).await
+    }
+
+    /// Type "Psiphon", fallback: the same, but every shape runs through `tor` (a live Tor, its SOCKS5 port is the
+    /// upstream). On success `tor` belongs to the returned Instance and goes away with it; on failure it is stopped.
+    pub async fn start_psiphon_via_tor(store: &Store, tor: super::tor::Instance, say: Say<'_>) -> Result<Instance, String> {
+        let port = tor.socks_port;
+        match Self::start_psiphon_inner(store, say, Some(port)).await {
+            Ok(mut inst) => {
+                inst.tor = Some(tor);
+                Ok(inst)
+            }
+            Err(e) => {
+                tor.stop().await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn start_psiphon_inner(store: &Store, say: Say<'_>, via: Option<u16>) -> Result<Instance, String> {
         cancel_prepare();
         let bins = bins(store).await?;
         let front = Front::load(store);
         // CDN fronting is the shape that survives the harshest filters, so it is tried first — and all shapes
         // are raced side by side instead of one after the other, with a fresh data folder for each one.
-        let modes: Vec<(&str, &'static str)> = if front.is_empty() {
-            vec![("cdn", "Psiphon (CDN fronting)"), ("auto", "Psiphon"), ("direct", "Psiphon (direct)")]
-        } else {
-            vec![("cdn", "Psiphon (your CDN fronting)"), ("auto", "Psiphon")]
+        let modes: Vec<(&str, &'static str)> = match (via.is_some(), front.is_empty()) {
+            (false, true) => vec![("cdn", "Psiphon (CDN fronting)"), ("auto", "Psiphon"), ("direct", "Psiphon (direct)")],
+            (false, false) => vec![("cdn", "Psiphon (your CDN fronting)"), ("auto", "Psiphon")],
+            (true, true) => vec![("auto", "Psiphon (Tor)"), ("cdn", "Psiphon (Tor, CDN fronting)")],
+            (true, false) => vec![("auto", "Psiphon (Tor)"), ("cdn", "Psiphon (Tor, your CDN fronting)")],
         };
+        let (ready_secs, wait_secs) = if via.is_some() { (PSIPHON_TOR_READY_SECS, PSIPHON_TOR_WAIT_SECS) } else { (PSIPHON_READY_SECS, PSIPHON_WAIT_SECS) };
         say(format!("Starting Psiphon: {} in parallel…", modes.iter().map(|(_, w)| *w).collect::<Vec<_>>().join(" · ")));
         let ports = free_ports(modes.len());
         let mut set = tokio::task::JoinSet::new();
         for ((mode, what), port) in modes.into_iter().zip(ports) {
-            let env = psiphon_env(store, &bins, &front, mode, port, None)?;
+            let env = psiphon_env(store, &bins, &front, mode, port, via, ready_secs)?;
             let mut p = Proc::spawn(store, &bins.aether, &env, port)?;
             set.spawn(async move {
-                let result = wait_ready(&mut p, Duration::from_secs(PSIPHON_WAIT_SECS), None, what).await;
+                let result = wait_ready(&mut p, Duration::from_secs(wait_secs), None, what).await;
                 (what.to_string(), port, p, result)
             });
         }
@@ -918,7 +959,7 @@ impl Instance {
                 Ok(d) => {
                     mark_psiphon(store);
                     set.abort_all();
-                    return Ok(Instance { socks_port: port, proc: p, name: what, ping_ms: d.as_millis() as u64, pinned: None, chain: Vec::new(), cfg: None });
+                    return Ok(Instance { socks_port: port, proc: p, name: what, ping_ms: d.as_millis() as u64, pinned: None, chain: Vec::new(), cfg: None, tor: None });
                 }
                 Err(e) => {
                     p.dump(store);
@@ -966,7 +1007,7 @@ fn fresh_psiphon_dir(store: &Store) -> Result<PathBuf, String> {
     Ok(p)
 }
 
-fn psiphon_env(store: &Store, bins: &bin::Bins, front: &Front, mode: &str, port: u16, via: Option<u16>) -> Result<Env, String> {
+fn psiphon_env(store: &Store, bins: &bin::Bins, front: &Front, mode: &str, port: u16, via: Option<u16>, ready_secs: u64) -> Result<Env, String> {
     let psi = bins.psiphon.as_ref().ok_or_else(|| "Psiphon isn't in this build (psiphon-tunnel-core is missing)".to_string())?;
     let pdir = fresh_psiphon_dir(store)?;
     let mut v = vec![
@@ -976,7 +1017,7 @@ fn psiphon_env(store: &Store, bins: &bin::Bins, front: &Front, mode: &str, port:
         e("AETHER_PSIPHON_BIN", psi.to_string_lossy().into_owned()),
         e("AETHER_PSIPHON_DIR", pdir.to_string_lossy().into_owned()),
         e("AETHER_PSIPHON_MODE", mode),
-        e("AETHER_PSIPHON_READY_SECS", PSIPHON_READY_SECS.to_string()),
+        e("AETHER_PSIPHON_READY_SECS", ready_secs.to_string()),
         e("AETHER_LOG_LEVEL", "info"),
     ];
     if !front.ips.is_empty() {
@@ -1084,7 +1125,7 @@ pub async fn prepare(via: Option<u16>) {
     }
     if !psiphon_ok(&store) && bins.psiphon.is_some() {
         let Ok(port) = free_port() else { return };
-        let Ok(env) = psiphon_env(&store, &bins, &Front::load(&store), "auto", port, via) else { return };
+        let Ok(env) = psiphon_env(&store, &bins, &Front::load(&store), "auto", port, via, PSIPHON_READY_SECS) else { return };
         if let Ok(mut p) = Proc::spawn(&store, &bins.aether, &env, port) {
             if wait_ready(&mut p, Duration::from_secs(PSIPHON_WAIT_SECS), None, "").await.is_ok() {
                 mark_psiphon(&store);

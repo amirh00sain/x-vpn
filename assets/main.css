@@ -342,3 +342,51 @@ button{transition:transform .5s var(--bounce),background-color .3s,opacity .3s}
   .gopt .t small{margin-top:1px;font-size:11.5px;line-height:1.25;display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden}
   .gopt .tick{width:17px;height:17px}
 }
+
+/* Advanced -> Relay */
+.rsteps{margin-top:10px;display:flex;flex-direction:column;gap:2px}
+.rs{display:flex;align-items:center;gap:10px;padding:6px 2px;color:var(--mut);font-size:14px}
+.rs i{width:10px;height:10px;border-radius:50%;flex:none;border:2px solid var(--line)}
+.rs b{font-weight:600;width:64px;flex:none}
+.rs small{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+.rs.run{color:var(--fg)}.rs.run i{border-color:var(--green);border-top-color:transparent;animation:spin 1s linear infinite}
+.rs.ok i{background:var(--green);border-color:var(--green)}
+.rs.bad{color:var(--red)}.rs.bad i{background:var(--red);border-color:var(--red)}
+.add.wide{flex:1;padding:10px 12px}
+.add.alt{background:rgba(var(--ov),.08);color:var(--fg)}
+/* hidden IP + eye */
+.chip .ipv{font-variant-numeric:tabular-nums}
+.chip .ipv.hid{letter-spacing:.12em}
+.eye{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;margin-left:6px;border-radius:8px;color:var(--mut);flex:none}
+.eye svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.eye:hover,.eye:focus-visible{color:var(--fg);outline:0}
+/* device id */
+.devid{display:flex;align-items:center;gap:10px;width:calc(100% - 32px);margin:10px 16px 0;padding:10px 12px;border-radius:12px;border:1px solid var(--line);color:var(--mut);font-size:13px;text-align:left}
+.devid .k{font-weight:700;letter-spacing:.04em;flex:none}
+.devid .v{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;font-family:ui-monospace,Menlo,Consolas,monospace;color:var(--fg)}
+.devid .cp{flex:none}
+
+/* relay alert + reset */
+.dlg{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:60;width:min(340px,calc(100% - 40px));padding:18px;border-radius:18px;background:var(--pop);border:1px solid var(--pop-line);box-shadow:0 18px 50px var(--shadow);display:flex;flex-direction:column;gap:8px}
+.dlg b{font-size:17px}.dlg small{color:var(--mut);font-size:14px;line-height:1.4}
+.resetb{display:block;width:calc(100% - 32px);margin:14px 16px 0;padding:11px;border-radius:12px;border:1px solid var(--line);color:var(--red);font-weight:600;font-size:14px}
+.resetb.armed{background:var(--red);color:#fff;border-color:var(--red)}
+
+/* relay menu: in the flow, compact, scrolls if ever needed (small phones) */
+.grp.rsel{overflow:hidden}
+.rrow{display:flex;align-items:stretch}
+.rrow .li{flex:1;min-width:0;border-bottom:0}
+.rrow .li .t small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.li .val.up .chev{transform:rotate(180deg)}
+.trash{flex:none;width:48px;display:grid;place-items:center;color:var(--mut);border-left:1px solid var(--line)}
+.trash svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.trash:hover,.trash:focus-visible{color:var(--red);outline:0}
+.trash.armed{background:var(--red);color:#fff}
+.rmenu{border-top:1px solid var(--line);padding:4px;max-height:min(46vh,280px);overflow-y:auto;-webkit-overflow-scrolling:touch}
+.ropt{display:flex;align-items:center;gap:10px;width:100%;padding:9px 10px;border-radius:12px;text-align:left;color:var(--fg)}
+.ropt .t{flex:1;min-width:0}
+.ropt .t b{display:block;font-weight:600;font-size:15px}
+.ropt .t small{display:block;color:var(--mut);font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ropt .tick{width:18px;height:18px;flex:none;fill:none;stroke:var(--green);stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round;opacity:0}
+.ropt.on{background:rgba(var(--ov),.1)}.ropt.on .tick{opacity:1}
+.ropt:active{background:rgba(var(--ov),.16)}

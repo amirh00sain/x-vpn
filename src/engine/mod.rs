@@ -17,6 +17,7 @@ mod meter;
 mod opera;
 mod firefox;
 mod ptprobe;
+pub mod relay;
 mod remote;
 mod session;
 mod share;
@@ -120,6 +121,7 @@ pub fn live_kind() -> Option<Kind> {
         3 => Some(Kind::Aether),
         4 => Some(Kind::Psiphon),
         6 => Some(Kind::Firefox),
+        7 => Some(Kind::Direct),
         _ => None,
     }
 }
@@ -154,10 +156,12 @@ pub enum Kind {
     Firefox,
     /// Tries every method, shows the ones that connected with ping and speed, the user picks.
     Auto,
+    /// Only with a relay (Settings -> Advanced -> Relay): no engine of its own, the relay itself is the way out.
+    Direct,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 7] = [Kind::Tor, Kind::Opera, Kind::Veepn, Kind::Aether, Kind::Psiphon, Kind::Firefox, Kind::Auto];
+    pub const ALL: [Kind; 8] = [Kind::Tor, Kind::Opera, Kind::Veepn, Kind::Aether, Kind::Psiphon, Kind::Firefox, Kind::Auto, Kind::Direct];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -168,6 +172,7 @@ impl Kind {
             Kind::Psiphon => "Psiphon",
             Kind::Firefox => "Firefox",
             Kind::Auto => "Auto",
+            Kind::Direct => "Direct",
         }
     }
 
@@ -180,6 +185,7 @@ impl Kind {
             Kind::Psiphon => "Psiphon's network: connects to its locations, domain fronting",
             Kind::Firefox => "Mozilla's free VPN: a Firefox Account, auto-picks the fastest server",
             Kind::Auto => "Tests every method, you pick by ping and speed",
+            Kind::Direct => "Straight through your relay, no VPN engine in between",
         }
     }
 
@@ -197,6 +203,7 @@ impl Kind {
             Kind::Psiphon => 4,
             Kind::Firefox => 6,
             Kind::Auto => 5,
+            Kind::Direct => 7,
         }
     }
 
@@ -208,6 +215,7 @@ impl Kind {
             "4" => Kind::Psiphon,
             "5" => Kind::Auto,
             "6" => Kind::Firefox,
+            "7" => Kind::Direct,
             _ => Kind::Tor,
         }
     }
@@ -279,6 +287,11 @@ pub struct Prefs {
     pub aether_proto: AetherProto,
     /// Settings → Log: adds the Log tab (left of Home).
     pub log: bool,
+    /// Opera / VeePN / Firefox / Psiphon: when they can't connect directly, start Tor to fetch their servers
+    /// (Psiphon runs through it). On by default.
+    pub tor_fallback: bool,
+    /// Settings -> Advanced -> Relay: carry all of the app's traffic through a relay on Railway / Vercel / Cloudflare.
+    pub relay: relay::Mode,
 }
 
 impl Default for Prefs {
@@ -293,6 +306,8 @@ impl Default for Prefs {
             scanner: false,
             aether_proto: AetherProto::default(),
             log: false,
+            tor_fallback: true,
+            relay: relay::Mode::Mine,
         }
     }
 }
@@ -300,7 +315,7 @@ impl Default for Prefs {
 impl Prefs {
     pub fn encode(&self) -> String {
         format!(
-            "{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{}",
             self.tun as u8,
             self.bypass_ir as u8,
             self.auto_connect as u8,
@@ -309,14 +324,16 @@ impl Prefs {
             self.share_lan as u8,
             self.scanner as u8,
             self.aether_proto.code(),
-            self.log as u8
+            self.log as u8,
+            self.tor_fallback as u8,
+            self.relay.code()
         )
     }
 
-    /// Accepts the old 3/5/6/7-field formats too (saved by earlier versions).
+    /// Accepts the old 3/5/6/7/8/9-field formats too (saved by earlier versions).
     pub fn decode(s: &str) -> Option<Self> {
         let v: Vec<&str> = s.trim().split(',').collect();
-        if !matches!(v.len(), 3 | 5 | 6 | 7 | 8 | 9) {
+        if !matches!(v.len(), 3 | 5 | 6 | 7 | 8 | 9 | 10 | 11) {
             return None;
         }
         let b = |x: &str| x == "1";
@@ -337,6 +354,12 @@ impl Prefs {
         if v.len() >= 9 {
             p.log = b(v[8]);
         }
+        if v.len() >= 10 {
+            p.tor_fallback = b(v[9]);
+        }
+        if v.len() >= 11 {
+            p.relay = relay::Mode::from_code(v[10]);
+        }
         // Android is always VpnService; on desktop the TUN mode is gone, so an old saved "on" is ignored.
         p.tun = cfg!(target_os = "android");
         Some(p)
@@ -351,6 +374,8 @@ pub(crate) enum Active {
     Aether(aether::Instance),
     Psiphon(aether::Instance),
     Firefox(firefox::Instance),
+    /// Kind::Direct: the relay's own port is the engine port; there is nothing to run.
+    Direct,
 }
 
 impl Active {
@@ -362,6 +387,7 @@ impl Active {
             Active::Aether(_) => "Aether",
             Active::Psiphon(_) => "Psiphon",
             Active::Firefox(_) => "The Firefox engine",
+            Active::Direct => "The relay",
         }
     }
 
@@ -372,6 +398,7 @@ impl Active {
             Active::Veepn(i) => i.alive(),
             Active::Aether(i) | Active::Psiphon(i) => i.alive(),
             Active::Firefox(i) => i.alive(),
+            Active::Direct => relay::active(),
         }
     }
 
@@ -417,6 +444,7 @@ impl Active {
             Active::Veepn(i) => i.stop().await,
             Active::Aether(i) | Active::Psiphon(i) => i.stop().await,
             Active::Firefox(i) => i.stop().await,
+            Active::Direct => {}
         }
     }
 }
@@ -447,10 +475,22 @@ pub async fn connect(prefs: Prefs, say: &dyn Fn(String)) -> Result<String, Strin
     crate::applog::info("connect", format!("Connecting · {}", prefs.kind.name()));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let mut job = rt().spawn(async move {
-        imp::connect(prefs, &move |s: String| {
+        let say = move |s: String| {
             let _ = tx.send(s);
-        })
-        .await
+        };
+        // The relay chain comes first: every engine below dials out through it (My network = no relay).
+        let note = match relay::start(prefs.relay, &say).await {
+            Ok(n) => n,
+            Err(e) => return Err(e),
+        };
+        match imp::connect(prefs, &say).await {
+            Ok(m) if note.is_empty() => Ok(m),
+            Ok(m) => Ok(format!("{m} · {note}")),
+            Err(e) => {
+                relay::stop().await;
+                Err(e)
+            }
+        }
     });
     if let Ok(mut g) = JOB.lock() {
         *g = Some(job.abort_handle());
@@ -504,6 +544,7 @@ pub async fn cancel() {
         .spawn(async {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             imp::disconnect().await;
+            relay::stop().await;
         })
         .await;
     CANCELLING.store(false, Ordering::SeqCst);
@@ -511,13 +552,33 @@ pub async fn cancel() {
 
 pub async fn disconnect() {
     crate::applog::info("connect", "Disconnecting");
-    let _ = rt().spawn(imp::disconnect()).await;
+    let _ = rt()
+        .spawn(async {
+            imp::disconnect().await;
+            relay::stop().await;
+        })
+        .await;
     crate::applog::info("connect", "Disconnected");
 }
 
 /// The app's own data folder (%APPDATA%/x-vpn, ~/.config/x-vpn, ...): the single-instance control file lives here.
 pub fn app_dir() -> std::path::PathBuf {
     store::Store::open().root().to_path_buf()
+}
+
+/// Settings -> Reset: disconnects and forgets every saved setting: relay tokens / deployments / custom proxy
+/// (the device id stays), the Firefox sign-in, Psiphon's fronting lists, the saved scan results and last route.
+/// The UI resets its own preferences (stored in the webview) at the same time.
+pub async fn reset_all() {
+    disconnect().await;
+    let st = store::Store::open();
+    for f in ["last_route.txt", "scan_best.txt", "good.txt", "psiphon_front.txt", "aether/endpoints.txt"] {
+        let _ = std::fs::remove_file(st.root().join(f));
+    }
+    firefox::sign_out(st.root());
+    firefox::cancel_signin();
+    firefox::clear_signin();
+    relay::reset();
 }
 
 pub fn recover() {
@@ -591,6 +652,9 @@ pub async fn set_share_lan(on: bool) -> Result<Proxies, String> {
 /// Polled by the UI while connected. `Some(message)` = the engine or the TUN helper died on its own.
 /// (With the kill switch on, traffic stays blocked until the user reconnects or disconnects.)
 pub fn health(prefs: Prefs) -> Option<String> {
+    if let Some(m) = relay::health() {
+        return Some(m);
+    }
     imp::health(prefs)
 }
 
@@ -734,7 +798,7 @@ async fn tor_paths(_store: &store::Store) -> Result<(tor::Paths, Option<std::pat
 /// Tor is started, and the API / server discovery is repeated through it. This happens on every failed
 /// attempt, not only the first one. As soon as the servers and credentials are in hand Tor is stopped again
 /// and Opera connects to them directly: only Opera is left running. Returns the engine and whether Tor helped.
-async fn start_opera(store: &store::Store, bypass_ir: bool, say: Say<'_>) -> Result<(opera::Instance, bool), String> {
+async fn start_opera(store: &store::Store, bypass_ir: bool, tor_fallback: bool, say: Say<'_>) -> Result<(opera::Instance, bool), String> {
     say("Preparing Opera…".into());
     let direct: Result<opera::Instance, String> = async {
         let p = opera::prepare(store.root(), None, say).await?;
@@ -753,6 +817,9 @@ async fn start_opera(store: &store::Store, bypass_ir: bool, say: Say<'_>) -> Res
         Ok(inst) => return Ok((inst, false)),
         Err(e) => e,
     };
+    if !tor_fallback {
+        return Err(format!("{first} (Connect via Tor is off in Settings)"));
+    }
 
     say(format!("Can't connect to Opera directly ({first}) — try with Tor…"));
     tokio::time::sleep(std::time::Duration::from_millis(1800)).await; // long enough to read
@@ -776,11 +843,14 @@ async fn start_opera(store: &store::Store, bypass_ir: bool, say: Say<'_>) -> Res
 /// Firefox Accounts, and Guardian are tried directly first. If any of those is blocked, Tor is started
 /// just long enough to fetch them, then the app connects to the (fastest) Mozilla server directly —
 /// the data path never goes through Tor, only this one-time discovery.
-async fn start_firefox(store: &store::Store, bypass_ir: bool, say: Say<'_>) -> Result<(firefox::Instance, bool), String> {
+async fn start_firefox(store: &store::Store, bypass_ir: bool, tor_fallback: bool, say: Say<'_>) -> Result<(firefox::Instance, bool), String> {
     say("Preparing Firefox…".into());
     let (prepared, via_tor) = match firefox::prepare(store.root(), None, say).await {
         Ok(p) => (p, false),
         Err(first) => {
+            if !tor_fallback {
+                return Err(format!("{first} (Connect via Tor is off in Settings)"));
+            }
             say(format!("Can't reach Mozilla's servers directly ({first}) — try with Tor…"));
             tokio::time::sleep(std::time::Duration::from_millis(1800)).await; // long enough to read
             let via = |s: String| say(format!("Firefox via Tor · {s}"));
@@ -813,11 +883,14 @@ async fn start_firefox(store: &store::Store, bypass_ir: bool, say: Say<'_>) -> R
 /// Starts the VeePN engine, fully automatic: the API, the guest login and the location are all chosen from what
 /// the network allows. If VeePN's API can't be reached directly (blocked domains, poisoned DNS) Tor is started
 /// just long enough to fetch the server lists, then VeePN connects to the (fastest) servers directly.
-async fn start_veepn(store: &store::Store, bypass_ir: bool, say: Say<'_>) -> Result<(veepn::Instance, bool), String> {
+async fn start_veepn(store: &store::Store, bypass_ir: bool, tor_fallback: bool, say: Say<'_>) -> Result<(veepn::Instance, bool), String> {
     say("Preparing VeePN…".into());
     let (prepared, via_tor) = match veepn::prepare(store.root(), None, say).await {
         Ok(p) => (p, false),
         Err(first) => {
+            if !tor_fallback {
+                return Err(format!("{first} (Connect via Tor is off in Settings)"));
+            }
             say(format!("Can't get VeePN's servers ({first}) — try with Tor…"));
             tokio::time::sleep(std::time::Duration::from_millis(1800)).await; // long enough to read
             let via = |s: String| say(format!("VeePN via Tor · {s}"));
@@ -845,6 +918,31 @@ async fn start_veepn(store: &store::Store, bypass_ir: bool, say: Say<'_>) -> Res
         }
     })?;
     Ok((inst, via_tor))
+}
+
+/// Starts Psiphon. Direct first (all shapes raced). If none comes up and `tor_fallback` is on, Tor is started and
+/// Psiphon is run *through* it (`AETHER_UPSTREAM`): unlike the other engines, Psiphon can't fetch its servers
+/// once and let go, so Tor stays up for as long as Psiphon runs. Returns the engine and whether Tor carries it.
+async fn start_psiphon(store: &store::Store, tor_fallback: bool, say: Say<'_>) -> Result<(aether::Instance, bool), String> {
+    let first = match aether::Instance::start_psiphon(store, say).await {
+        Ok(inst) => return Ok((inst, false)),
+        Err(e) => e,
+    };
+    if !tor_fallback {
+        return Err(format!("{first} (Connect via Tor is off in Settings)"));
+    }
+    say("Can't connect to Psiphon directly — try with Tor…".into());
+    tokio::time::sleep(std::time::Duration::from_millis(1800)).await; // long enough to read
+    let via = |s: String| say(format!("Psiphon via Tor · {s}"));
+    let (paths, bundle_dir) = tor_paths(store).await.map_err(|e| format!("{first}. Tor isn't available either ({e})"))?;
+    let (tor_inst, _bridge) = session::bootstrap(&paths, store, bundle_dir.as_deref(), false, &via)
+        .await
+        .map_err(|e| format!("{first}. Tor couldn't connect either ({e})"))?;
+    via("Tor is up, starting Psiphon through it…".into());
+    let inst = aether::Instance::start_psiphon_via_tor(store, tor_inst, &via)
+        .await
+        .map_err(|e| format!("{first}. Psiphon through Tor didn't connect either ({e})"))?;
+    Ok((inst, true))
 }
 
 // ---------------------------------------------------------------- Aether / Psiphon / Auto: API for the UI
@@ -1065,7 +1163,7 @@ async fn launch_engine(kind: Kind, prefs: Prefs, store: &store::Store, say: Say<
         }
         Kind::Opera => {
             // `.ir` direct connections would loop back into the tunnel, so that bypass is system-proxy only.
-            let (inst, via_tor) = start_opera(store, prefs.bypass_ir && !prefs.tun, say).await?;
+            let (inst, via_tor) = start_opera(store, prefs.bypass_ir && !prefs.tun, prefs.tor_fallback, say).await?;
             let port = inst.socks_port;
             say("Checking the connection…".into());
             let ms = match opera::verify(port).await {
@@ -1079,7 +1177,7 @@ async fn launch_engine(kind: Kind, prefs: Prefs, store: &store::Store, say: Say<
             Ok(Launched { kind, active: Active::Opera(inst), port, note, check: Check::Generic, bridge: None })
         }
         Kind::Veepn => {
-            let (inst, via_tor) = start_veepn(store, prefs.bypass_ir && !prefs.tun, say).await?;
+            let (inst, via_tor) = start_veepn(store, prefs.bypass_ir && !prefs.tun, prefs.tor_fallback, say).await?;
             let port = inst.socks_port;
             say("Checking the connection…".into());
             let ms = match veepn::verify(port).await {
@@ -1093,7 +1191,7 @@ async fn launch_engine(kind: Kind, prefs: Prefs, store: &store::Store, say: Say<
             Ok(Launched { kind, active: Active::Veepn(inst), port, note, check: Check::Generic, bridge: None })
         }
         Kind::Firefox => {
-            let (inst, via_tor) = start_firefox(store, prefs.bypass_ir && !prefs.tun, say).await?;
+            let (inst, via_tor) = start_firefox(store, prefs.bypass_ir && !prefs.tun, prefs.tor_fallback, say).await?;
             let port = inst.socks_port;
             say("Checking the connection…".into());
             let ms = match firefox::verify(port).await {
@@ -1114,9 +1212,18 @@ async fn launch_engine(kind: Kind, prefs: Prefs, store: &store::Store, say: Say<
             Ok(Launched { kind, active: Active::Aether(inst), port, note, check: Check::Generic, bridge: None })
         }
         Kind::Psiphon => {
-            let inst = aether::Instance::start_psiphon(store, say).await?;
-            let (port, note) = (inst.socks_port, inst.label());
+            let (inst, via_tor) = start_psiphon(store, prefs.tor_fallback, say).await?;
+            let (port, note) = (inst.socks_port, format!("{}{}", inst.label(), if via_tor { " · through Tor" } else { "" }));
             Ok(Launched { kind, active: Active::Psiphon(inst), port, note, check: Check::Generic, bridge: None })
+        }
+        Kind::Direct => {
+            let Some(port) = relay::port() else {
+                return Err("Direct needs a relay: pick Railway, Vercel, Worker Cloudflare or Custom in Settings → Advanced → Relay".to_string());
+            };
+            say("Checking the relay…".into());
+            let ms = opera::verify(port).await.map_err(|e| format!("The relay is up but traffic doesn't flow ({e})"))?;
+            let note = format!("Direct · check {} ms", ms.as_millis());
+            Ok(Launched { kind, active: Active::Direct, port, note, check: Check::Generic, bridge: None })
         }
         // not an engine of its own: `imp::connect` runs `auto::run`, which launches the others through here
         Kind::Auto => Err("Auto picks one of the other methods".to_string()),

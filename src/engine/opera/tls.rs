@@ -167,7 +167,21 @@ async fn socks_tcp(port: u16, addr: SocketAddr, d: Duration) -> Result<TcpStream
 }
 
 /// Like `connect`, but with `upstream = Some(port)` the TCP connection goes through that local SOCKS5 proxy.
+/// With `upstream = None` and a relay chain switched on (Settings -> Advanced -> Relay) the connection goes through
+/// the relay instead of straight out: every engine's own traffic (API calls, server tests, the data connection) uses
+/// this function, so one line here puts all of it behind the relay.
 pub async fn connect_via(
+    upstream: Option<u16>,
+    addr: SocketAddr,
+    cfg: Arc<ClientConfig>,
+    name: ServerName<'static>,
+    secs: u64,
+) -> Result<TlsStream<TcpStream>, String> {
+    connect_direct(upstream.or_else(crate::engine::relay::port), addr, cfg, name, secs).await
+}
+
+/// `connect_via` without the relay: what the relay itself uses to find its own server.
+pub async fn connect_direct(
     upstream: Option<u16>,
     addr: SocketAddr,
     cfg: Arc<ClientConfig>,

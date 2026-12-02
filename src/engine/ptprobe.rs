@@ -41,6 +41,10 @@ async fn start(lyrebird: &Path, state: &Path) -> Result<Pt, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    // A relay chain is on: the bridge handshakes (the "ping" of every bridge) go through it as well.
+    if let Some(p) = super::relay::port() {
+        cmd.env("TOR_PT_PROXY", format!("socks5://127.0.0.1:{p}"));
+    }
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 

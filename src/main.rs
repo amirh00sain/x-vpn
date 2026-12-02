@@ -429,7 +429,7 @@ fn use_desktop(ctx: Ctx) {
             let item = |id: &str, text: &str| MenuItem::with_id(id, text, true, None);
             let menu = Menu::new();
             let types = Submenu::new("Type", true);
-            for k in Kind::ALL {
+            for k in Kind::ALL.into_iter().filter(|k| *k != Kind::Direct) {
                 let _ = types.append(&item(&format!("type:{}", k.name().to_ascii_lowercase()), k.name()));
             }
             let _ = menu.append(&item("show", "Open X VPN"));
@@ -834,6 +834,7 @@ fn App() -> Element {
                 div { class: if tab() == 3 { "screen on" } else { "screen" }, LogTab {} }
             }
 
+            RelayAlert {}
             div { class: "dock",
                 div { class: "{tabs_class}", style: "--i:{pos}",
                     div { class: "hl" }
@@ -919,6 +920,8 @@ fn HomeTab() -> Element {
     let (up_bps, down_bps) = (ctx.speed)();
     let (dl, ul) = (rate(down_bps), rate(up_bps));
     let auto_rows = (ctx.auto)();
+    // The exit IP is hidden until the eye next to it is tapped.
+    let mut ip_hidden = use_signal(|| true);
     // Read prefs with `()` (not `peek()`) so this component subscribes to it and re-renders when the mode changes.
     let cur_prefs = (ctx.prefs)();
     let aether_mode = if cur_prefs.kind == Kind::Aether { Some(cur_prefs.aether_proto) } else { None };
@@ -1007,7 +1010,17 @@ fn HomeTab() -> Element {
                             path { d: "M12 3c2.6 2.8 3.9 5.8 3.9 9s-1.3 6.2-3.9 9c-2.6-2.8-3.9-5.8-3.9-9S9.4 5.8 12 3z" }
                         }
                         match &ip {
-                            IpUi::Ok(s) => rsx! { span { "{s}" } },
+                            IpUi::Ok(s) => rsx! {
+                                span { class: if ip_hidden() { "ipv hid" } else { "ipv" }, if ip_hidden() { "••• ••• ••• •••" } else { "{s}" } }
+                                button { class: "eye", aria_label: if ip_hidden() { "Show IP" } else { "Hide IP" }, title: if ip_hidden() { "Show IP" } else { "Hide IP" },
+                                    onclick: move |_| { let v = ip_hidden(); ip_hidden.set(!v); },
+                                    svg { view_box: "0 0 24 24",
+                                        path { d: "M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z" }
+                                        circle { cx: "12", cy: "12", r: "3" }
+                                        if ip_hidden() { path { d: "M4 4l16 16" } }
+                                    }
+                                }
+                            },
                             IpUi::Fail => rsx! { span { class: "mut", "IP unavailable" } },
                             _ => rsx! { span { class: "mut", "Getting IP…" } },
                         }
@@ -1260,7 +1273,7 @@ fn SettingsTab() -> Element {
                     if open() {
                         div { class: "scrim", onclick: move |_| open.set(false) }
                         div { class: "gmenu", role: "listbox",
-                            for k in Kind::ALL {
+                            for k in Kind::ALL.into_iter().filter(|k| *k != Kind::Direct || p.relay != engine::relay::Mode::Mine) {
                                 button { key: "{k.name()}", class: if p.kind == k { "gopt on" } else { "gopt" }, role: "option",
                                     onclick: move |_| { let mut n = prefs(); n.kind = k; prefs.set(n); save(n); open.set(false); },
                                     div { class: "t", b { "{k.name()}" } small { "{k.blurb()}" } }
@@ -1272,9 +1285,15 @@ fn SettingsTab() -> Element {
                 }
                 if p.kind == Kind::Psiphon { PsiphonBox {} }
                 if p.kind == Kind::Firefox { FirefoxBox {} }
+                AdvancedBox {}
                 div { class: "grp rise", style: "--d:2",
                     Row { title: "Bypass .ir sites", sub: "Iranian websites connect directly (system proxy mode only)", on: p.bypass_ir,
                         onclick: move |_| { let mut n = prefs(); n.bypass_ir = !n.bypass_ir; prefs.set(n); save(n); } }
+                    Row { title: "Connect via Tor", sub: "If Opera, VeePN, Firefox or Psiphon can't connect directly, start Tor to reach them (Psiphon then runs through Tor)", on: p.tor_fallback,
+                        onclick: move |_| { let mut n = prefs(); n.tor_fallback = !n.tor_fallback; prefs.set(n); save(n); } }
+                    if p.relay != engine::relay::Mode::Mine {
+                        small { class: "nwarn", "You don't need this with a relay: the relay already carries the app to the servers, so it was turned off for you. You can still turn it on." }
+                    }
                     Row { title: "Turn on scanner", sub: "Adds a Scan tab (WireGuard, MASQUE, Tor) that finds and saves the fastest endpoint. Connect (Tor, Aether) then uses it", on: p.scanner,
                         onclick: move |_| { let mut n = prefs(); n.scanner = !n.scanner; prefs.set(n); save(n); } }
                     Row { title: "Log", sub: "Adds a Log tab (left of Home) that shows what the app is doing: connect steps, scans, errors", on: p.log,
@@ -1299,6 +1318,8 @@ fn SettingsTab() -> Element {
                     }
                 }
                 div { class: "ver rise", style: "--d:4", "X VPN v{engine::current_version()}" }
+                ResetButton {}
+                DeviceId {}
             }
         }
     }
@@ -1633,5 +1654,367 @@ fn PsiphonBox() -> Element {
                 }
             }
         }
+    }
+}
+
+
+/// Settings -> Advanced accordion (closed by default). For now it holds **Relay**: pick where the app's traffic
+/// leaves from - My network (normal) or a relay of your own on Railway / Vercel / Cloudflare Workers. A token is
+/// all it takes: the app starts Tor, deploys the relay through it, and from then on every engine runs through it
+/// (the update check excepted). See engine/relay/.
+#[component]
+fn AdvancedBox() -> Element {
+    use engine::relay::{self, deploy, Mode};
+    let ctx: Ctx = use_context();
+    let mut prefs = ctx.prefs;
+    let mut open = use_signal(|| false);
+    let mut menu = use_signal(|| false);
+    let mut token = use_signal(String::new);
+    let mut err = use_signal(String::new);
+    let mut dep = use_signal(deploy::view);
+    let mut ver = use_signal(|| 0u32);
+    let mut host_in = use_signal(String::new);
+    let mut port_in = use_signal(String::new);
+    let mut cbusy = use_signal(|| false);
+    let mut cinfo = use_signal(relay::custom_info);
+    let mut trash = use_signal(|| false);
+    let mut after_del = use_signal(|| false);
+
+    // The deploy runs in the background; keep the steps in sync with it.
+    use_future(move || async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            let v = deploy::view();
+            // after the bin: when the platform's copy is deleted, go back to My network
+            if *after_del.peek() && !v.running {
+                after_del.set(false);
+                if v.error.is_empty() {
+                    relay_pick(prefs, menu, err, relay::Mode::Mine);
+                }
+            }
+            if *dep.peek() != v {
+                dep.set(v);
+            }
+        }
+    });
+
+    let _ = ver();
+    let mode = prefs().relay;
+    let info = relay::info(mode);
+    let v = dep();
+    let mine = mode == Mode::Mine;
+    let sub = if mine {
+        "Relay: My network".to_string()
+    } else if info.domain.is_empty() {
+        format!("Relay: {} · not deployed", mode.name())
+    } else {
+        format!("Relay: {} · {}", mode.name(), info.domain)
+    };
+    let shown = v.mode == Some(mode) && !v.steps.is_empty();
+    let can_remove = !mine && !info.domain.is_empty() && !v.running;
+    let sub_short = if mine { "Where the app's traffic leaves from".to_string() } else if info.domain.is_empty() { "Not deployed yet".to_string() } else { info.domain.clone() };
+
+    rsx! {
+        div { class: if open() { "grp acc open rise" } else { "grp acc rise" }, style: "--d:2",
+            button { class: "li", onclick: move |_| { let o = open(); open.set(!o); },
+                div { class: "t", b { "Advanced" } small { "{sub}" } }
+                div { class: "val", svg { class: "chev", view_box: "0 0 24 24", path { d: "M6 9l6 6 6-6" } } }
+            }
+            if open() {
+                div { class: "accb",
+                    // the Relay option; tapping it opens a compact list right under it (in the flow, so it can't be
+                    // clipped or run off a small phone screen), and the bin on the right deletes the relay
+                    div { class: "grp rsel", style: "margin-top:10px",
+                        div { class: "rrow",
+                            button { class: "li", onclick: move |_| { let o = menu(); menu.set(!o); },
+                                div { class: "t", b { "Relay" } small { "{sub_short}" } }
+                                div { class: if menu() { "val up" } else { "val" }, "{mode.name()}"
+                                    svg { class: "chev", view_box: "0 0 24 24", path { d: "M6 9l6 6 6-6" } }
+                                }
+                            }
+                            if can_remove {
+                                button { class: if trash() { "trash armed" } else { "trash" }, aria_label: "Delete relay",
+                                    title: if trash() { "Tap again to delete" } else { "Delete relay" },
+                                    onclick: move |_| {
+                                        if !trash() {
+                                            trash.set(true);
+                                            spawn(async move {
+                                                tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+                                                trash.set(false);
+                                            });
+                                            return;
+                                        }
+                                        trash.set(false);
+                                        if mode == Mode::Custom {
+                                            relay::custom_forget();
+                                            cinfo.set(None);
+                                            relay_pick(prefs, menu, err, Mode::Mine);
+                                        } else {
+                                            match deploy::remove_job(mode) {
+                                                // back to My network once the platform's copy is gone
+                                                Ok(()) => { err.set(String::new()); after_del.set(true); }
+                                                Err(e) => err.set(e),
+                                            }
+                                        }
+                                    },
+                                    svg { view_box: "0 0 24 24",
+                                        path { d: "M4 7h16" }
+                                        path { d: "M9 7V4.5h6V7" }
+                                        path { d: "M6.5 7l.9 12.5h9.2L17.5 7" }
+                                        path { d: "M10 11v5M14 11v5" }
+                                    }
+                                }
+                            }
+                        }
+                        if menu() {
+                            div { class: "rmenu", role: "listbox",
+                                for m in Mode::ALL {
+                                    button { key: "{m.name()}", class: if mode == m { "ropt on" } else { "ropt" }, role: "option",
+                                        onclick: move |_| relay_pick(prefs, menu, err, m),
+                                        div { class: "t", b { "{m.name()}" } small { "{m.short()}" } }
+                                        svg { class: "tick", view_box: "0 0 24 24", path { d: "M5 12.5l4.5 4.5L19 7.5" } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if mode == Mode::Custom {
+                        match cinfo() {
+                            Some((h, pt, pr)) => rsx! {
+                                small { class: "nwarn", style: "padding-left:0", "Using {h}:{pt} as {pr}. Every connect tries all protocols again." }
+                            },
+                            None => rsx! {
+                                small { class: "nwarn", style: "padding-left:0", "Enter your proxy. SOCKS5, SOCKS4, HTTP and HTTPS are all tried and the one that answers is used." }
+                            },
+                        }
+                        div { class: "addrow",
+                            input { r#type: "text", placeholder: "Address, e.g. 203.0.113.5", value: "{host_in}", spellcheck: false,
+                                oninput: move |e| host_in.set(e.value()) }
+                            input { r#type: "text", placeholder: "Port", value: "{port_in}", style: "max-width:84px", spellcheck: false,
+                                oninput: move |e| port_in.set(e.value()) }
+                        }
+                        div { class: "addrow",
+                            button { class: "add wide", disabled: cbusy(), onclick: move |_| {
+                                let h = host_in();
+                                let pt = port_in().trim().parse::<u16>().unwrap_or(0);
+                                if h.trim().is_empty() || pt == 0 { err.set("Enter the address and a port (1-65535)".into()); return; }
+                                cbusy.set(true);
+                                err.set(String::new());
+                                spawn(async move {
+                                    match relay::custom_add(h, pt).await {
+                                        Ok(_) => { cinfo.set(relay::custom_info()); err.set(String::new()); }
+                                        Err(e) => err.set(e),
+                                    }
+                                    cbusy.set(false);
+                                });
+                            }, if cbusy() { "Trying protocols…" } else { "Test and add" } }
+                            if cinfo().is_some() {
+                                button { class: "add wide alt", onclick: move |_| { relay::custom_forget(); cinfo.set(None); }, "Remove" }
+                            }
+                        }
+                        if !err().is_empty() { small { class: "nwarn", style: "color:var(--red);padding-left:0", "{err}" } }
+                    }
+                    if !mine && mode != Mode::Custom {
+                        if info.domain.is_empty() && !v.running {
+                            small { class: "nwarn", style: "padding-left:0", "{mode.token_hint()}" }
+                        }
+                        if !v.running {
+                            div { class: "addrow",
+                                input { r#type: "password", placeholder: if info.has_token { "Token saved — paste a new one to replace it" } else { "Paste the token" },
+                                    value: "{token}", spellcheck: false, oninput: move |e| token.set(e.value()) }
+                                button { class: "add", onclick: move |_| {
+                                    let t = token();
+                                    if t.trim().is_empty() { err.set("Paste a token first".into()); return; }
+                                    relay::set_token(mode, &t);
+                                    token.set(String::new());
+                                    // the token is in: Tor starts and the deploy begins
+                                    match deploy::start_job(mode) {
+                                        Ok(()) => err.set(String::new()),
+                                        Err(e) => err.set(e),
+                                    }
+                                    let n = ver();
+                                    ver.set(n + 1);
+                                }, "Deploy" }
+                            }
+                            a { href: "{mode.token_url()}", onclick: move |e| { e.prevent_default(); platform::open_url(mode.token_url()); },
+                                small { class: "nwarn", style: "padding-left:0", "Get a {mode.name()} token" } }
+                        }
+                        if shown {
+                            div { class: "rsteps",
+                                for (i, st) in v.steps.iter().enumerate() {
+                                    div { key: "{i}", class: step_class(st.state),
+                                        i {}
+                                        b { "{st.label}" }
+                                        small { "{st.msg}" }
+                                    }
+                                }
+                            }
+                            if !v.error.is_empty() { small { class: "nwarn", style: "color:var(--red);padding-left:0", "{v.error}" } }
+                            if v.done && !v.running { small { class: "nwarn", style: "padding-left:0", "Ready. Connect, and everything goes through {mode.name()}." } }
+                        }
+                        if v.running {
+                            button { class: "add wide", onclick: move |_| { deploy::cancel(); dep.set(deploy::view()); }, "Cancel" }
+                        } else if info.has_token {
+                            div { class: "addrow",
+                                if !info.domain.is_empty() {
+                                    button { class: "add wide", onclick: move |_| {
+                                        match deploy::start_job(mode) { Ok(()) => err.set(String::new()), Err(e) => err.set(e) }
+                                    }, "Deploy again" }
+                                }
+                                button { class: "add wide alt", onclick: move |_| { relay::clear_token(mode); deploy::clear_view(); dep.set(deploy::view()); let n = ver(); ver.set(n + 1); }, "Forget token" }
+                            }
+                        }
+                        if !err().is_empty() { small { class: "nwarn", style: "color:var(--red);padding-left:0", "{err}" } }
+                        small { class: "nwarn", style: "padding-left:0",
+                            "Only this device can use the relay (see id, at the bottom of Settings). The update check never goes through it." }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn step_class(s: engine::relay::StepState) -> &'static str {
+    use engine::relay::StepState;
+    match s {
+        StepState::Wait => "rs",
+        StepState::Run => "rs run",
+        StepState::Ok => "rs ok",
+        StepState::Fail => "rs bad",
+    }
+}
+
+/// Picks a relay platform in the Advanced menu and saves it. A platform that already has a token but nothing
+/// deployed yet starts its deploy right away.
+fn relay_pick(mut prefs: Signal<Prefs>, mut menu: Signal<bool>, mut err: Signal<String>, m: engine::relay::Mode) {
+    use engine::relay::{self, deploy, Mode};
+    let mut n = prefs();
+    n.relay = m;
+    if m != Mode::Mine {
+        n.tor_fallback = false; // not needed behind a relay (it can be turned back on in Settings)
+    } else if n.kind == Kind::Direct {
+        n.kind = Kind::Tor; // Direct only exists with a relay
+    }
+    prefs.set(n);
+    save(n);
+    menu.set(false);
+    err.set(String::new());
+    if m != Mode::Mine {
+        let i = relay::info(m);
+        if i.has_token && i.domain.is_empty() {
+            if let Err(e) = deploy::start_job(m) {
+                err.set(e);
+            }
+        }
+    }
+}
+
+/// Bottom of Settings: this device's id. The relays you deploy answer only this id. Tap to copy.
+#[component]
+fn DeviceId() -> Element {
+    let id = use_hook(engine::relay::device_id);
+    let mut copied = use_signal(|| false);
+    let c = id.clone();
+    rsx! {
+        button { class: "devid rise", style: "--d:5", title: "Copy",
+            onclick: move |_| {
+                let _ = document::eval(&format!("navigator.clipboard&&navigator.clipboard.writeText('{c}')"));
+                copied.set(true);
+                spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+                    copied.set(false);
+                });
+            },
+            span { class: "k", "id" }
+            span { class: "v", "{id}" }
+            span { class: "cp", if copied() { "Copied" } else { "Copy" } }
+        }
+    }
+}
+
+/// "The relay isn't answering - switch to My network?" The app never switches by itself: it asks. Switching sets
+/// the relay to My network (and puts "Connect via Tor" back on) and connects again.
+#[component]
+fn RelayAlert() -> Element {
+    let ctx: Ctx = use_context();
+    let mut text = use_signal(|| Option::<String>::None);
+    use_future(move || async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            let a = engine::relay::alert();
+            if *text.peek() != a {
+                text.set(a);
+            }
+        }
+    });
+    let Some(t) = text() else { return rsx! {} };
+    rsx! {
+        div { class: "scrim", onclick: move |_| { engine::relay::clear_alert(); text.set(None); } }
+        div { class: "dlg", role: "alertdialog",
+            b { "Relay isn't answering" }
+            small { "{t}" }
+            small { "Switch to My network and connect without the relay?" }
+            div { class: "addrow",
+                button { class: "add wide", onclick: move |_| {
+                    engine::relay::clear_alert();
+                    text.set(None);
+                    let (mut prefs, mut status, mut msg) = (ctx.prefs, ctx.status, ctx.msg);
+                    let mut n = prefs();
+                    n.relay = engine::relay::Mode::Mine;
+                    n.tor_fallback = true;
+                    if n.kind == Kind::Direct { n.kind = Kind::Tor; }
+                    prefs.set(n);
+                    save(n);
+                    spawn(async move {
+                        match status() {
+                            Status::Connecting => engine::cancel().await,
+                            Status::On => engine::disconnect().await,
+                            Status::Off => {}
+                        }
+                        msg.set(Msg::None);
+                        status.set(Status::Off);
+                        toggle(ctx);
+                    });
+                }, "Switch" }
+                button { class: "add wide alt", onclick: move |_| { engine::relay::clear_alert(); text.set(None); }, "Keep waiting" }
+            }
+        }
+    }
+}
+
+/// Bottom of Settings: puts every setting back to how a fresh install starts. Two taps (the first one arms it).
+#[component]
+fn ResetButton() -> Element {
+    let ctx: Ctx = use_context();
+    let mut armed = use_signal(|| false);
+    let mut busy = use_signal(|| false);
+    rsx! {
+        button { class: if armed() { "resetb armed" } else { "resetb" }, disabled: busy(),
+            onclick: move |_| {
+                if !armed() {
+                    armed.set(true);
+                    spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(4000)).await;
+                        armed.set(false);
+                    });
+                    return;
+                }
+                armed.set(false);
+                busy.set(true);
+                let (mut prefs, mut status, mut msg) = (ctx.prefs, ctx.status, ctx.msg);
+                spawn(async move {
+                    if status() == Status::Connecting { engine::cancel().await; }
+                    engine::reset_all().await;
+                    status.set(Status::Off);
+                    msg.set(Msg::None);
+                    let p = Prefs::default();
+                    prefs.set(p);
+                    let _ = document::eval("localStorage.removeItem('ovpn');localStorage.removeItem('xvtheme');document.documentElement.setAttribute('data-theme','dark')");
+                    busy.set(false);
+                });
+            },
+            if busy() { "Resetting…" } else if armed() { "Tap again: reset all settings" } else { "Reset all settings" }
+        }
+        small { class: "nwarn", style: "text-align:center", "Disconnects, then forgets preferences, relay tokens and deployments, the custom proxy, the Firefox sign-in and saved scans. The id stays." }
     }
 }

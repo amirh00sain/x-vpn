@@ -28,8 +28,13 @@ pub fn sources(store: &Store) -> Vec<String> {
     v
 }
 
-#[cfg(not(target_os = "android"))]
+/// Every download of the app goes through the relay chain when one is on; `socks` (a Tor / engine port) wins.
 pub(super) async fn get(url: &str, socks: Option<u16>, limit: Duration) -> Result<String, String> {
+    get_raw(url, socks.or_else(super::relay::port), limit).await
+}
+
+#[cfg(not(target_os = "android"))]
+pub(super) async fn get_raw(url: &str, socks: Option<u16>, limit: Duration) -> Result<String, String> {
     let mut b = reqwest::Client::builder().timeout(limit).user_agent("x-vpn");
     if let Some(p) = socks {
         // socks5h: let Tor resolve the name
@@ -45,7 +50,7 @@ pub(super) async fn get(url: &str, socks: Option<u16>, limit: Duration) -> Resul
 
 /// Android has no HTTPS stack in the Rust build; the Kotlin side (XVpn.httpGet) does the request.
 #[cfg(target_os = "android")]
-pub(super) async fn get(url: &str, socks: Option<u16>, limit: Duration) -> Result<String, String> {
+pub(super) async fn get_raw(url: &str, socks: Option<u16>, limit: Duration) -> Result<String, String> {
     let url = url.to_string();
     let ms = limit.as_millis().min(60_000) as i32;
     match tokio::task::spawn_blocking(move || crate::platform::android::http_get(&url, socks, ms)).await {
