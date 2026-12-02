@@ -602,7 +602,7 @@ async fn railway(up: u16, e: &cfg::Entry, idh: &str, say: crate::engine::Say<'_>
     set(TOKEN, StepState::Ok, who["email"].as_str().or(who["name"].as_str()).unwrap_or(""));
 
     set(DEPLOY, StepState::Run, "");
-    say("Railway relay · creating the service");
+    say("Railway relay · creating the service".to_string());
     let vars = json!({ "RELAY_JS": b64(&node_code(idh)), "PORT": "8080" });
     let (mut project, mut env, mut service, mut domain) = (
         e.rf["project"].as_str().unwrap_or("").to_string(),

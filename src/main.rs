@@ -242,7 +242,7 @@ static CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Connect / disconnect. While connecting, a tap cancels the attempt.
 fn toggle(ctx: Ctx) {
-    let Ctx { mut status, mut msg, mut progress, mut prefs, scan, scan_wg, scan_mq, .. } = ctx;
+    let Ctx { mut status, mut msg, mut progress, prefs, scan, scan_wg, scan_mq, .. } = ctx;
     let busy = |s: &ScanUi| matches!(s, ScanUi::Busy(_));
     if status() == Status::Off && (busy(&scan.peek()) || busy(&scan_wg.peek()) || busy(&scan_mq.peek())) {
         msg.set(Msg::Err("A scan is running. Wait for it, or tap Cancel in the Scan tab.".into()));
@@ -1666,7 +1666,7 @@ fn PsiphonBox() -> Element {
 fn AdvancedBox() -> Element {
     use engine::relay::{self, deploy, Mode};
     let ctx: Ctx = use_context();
-    let mut prefs = ctx.prefs;
+    let prefs = ctx.prefs;
     let mut open = use_signal(|| false);
     let mut menu = use_signal(|| false);
     let mut token = use_signal(String::new);
