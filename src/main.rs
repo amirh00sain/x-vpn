@@ -1677,7 +1677,7 @@ fn PsiphonBox() -> Element {
 fn AdvancedBox() -> Element {
     use engine::relay::{self, deploy, Mode};
     let ctx: Ctx = use_context();
-    let prefs = ctx.prefs;
+    let mut prefs = ctx.prefs;
     let mut open = use_signal(|| false);
     let mut menu = use_signal(|| false);
     let mut token = use_signal(String::new);
