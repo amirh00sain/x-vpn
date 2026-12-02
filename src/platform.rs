@@ -273,6 +273,18 @@ pub mod android {
         })
     }
 
+    /// True when the CA is in Android's user trust store (checked, not assumed).
+    pub fn ca_installed(der: &[u8]) -> Result<bool, String> {
+        with_env(|env, act| {
+            let cls = app_class(env, act)?;
+            let arr = env.new_byte_array(der.len() as i32)?;
+            let signed: Vec<i8> = der.iter().map(|&b| b as i8).collect();
+            env.set_byte_array_region(&arr, 0, &signed)?;
+            let jarr = JObject::from(arr);
+            env.call_static_method(&cls, "isCaInstalled", "([B)Z", &[JValue::Object(&jarr)])?.z()
+        })
+    }
+
     /// 0 = never asked, 1 = installer shown, -1 = cancelled.
     #[allow(dead_code)]
     pub fn ca_install_state() -> Result<i32, String> {

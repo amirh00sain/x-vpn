@@ -595,6 +595,22 @@ pub fn install_request(store: &super::store::Store) -> Result<(), String> {
     }
 }
 
+/// Android: is the CA really in the user trust store right now? (None = no CA yet / not Android)
+pub fn ca_installed(store: &super::store::Store) -> Option<bool> {
+    #[cfg(target_os = "android")]
+    {
+        let pem = std::fs::read_to_string(store.root().join("mitm").join("ca.crt")).ok()?;
+        let mut rd = io::Cursor::new(pem.as_bytes());
+        let der = rustls_pemfile::certs(&mut rd).next()?.ok()?.to_vec();
+        crate::platform::android::ca_installed(&der).ok()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = store;
+        None
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn install_ca_linux(cert_path: &Path, _cert_pem: &str) {
     // System trust (requires privileges; best effort).

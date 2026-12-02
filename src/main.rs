@@ -1286,6 +1286,7 @@ fn SettingsTab() -> Element {
                 if p.kind == Kind::Psiphon { PsiphonBox {} }
                 if p.kind == Kind::Firefox { FirefoxBox {} }
                 if p.kind == Kind::Mitm { CaBox {} }
+                RelayBox {}
                 AdvancedBox {}
                 div { class: "slinks rise", style: "--d:3",
                     a { class: "tg", href: TG_URL, aria_label: "Telegram",
@@ -1407,25 +1408,24 @@ fn pill(ok: bool, busy: bool) -> &'static str {
     }
 }
 
-/// Settings -> MITM CA (Android). The first MITM connect opens the installer once; this button opens it again.
-/// It is a system dialog, so the user — not the app — decides to trust the certificate.
+/// Settings -> MITM CA (Android): a small button. Android 10 and older: the system "Install certificate" screen.
+/// Android 11+: the .crt is saved to Downloads and Security settings open (the system refuses installs from an
+/// app). The user, not the app, decides to trust the certificate.
 #[component]
 fn CaBox() -> Element {
     let mut note = use_signal(String::new);
     rsx! {
-        div { class: "grp rise", style: "--d:2",
-            button { class: "li", title: "Install the CA with Android's own dialog (no root)",
+        div { class: "rise", style: "--d:2;padding:4px 0",
+            button { class: "add alt", style: "padding:7px 14px;font-size:13px",
                 onclick: move |_| {
                     note.set(match engine::mitm_install_ca() {
-                        Ok(()) => "Android's certificate installer is opening — confirm it there.".into(),
+                        Ok(()) => String::new(),
                         Err(e) => e,
                     });
                 },
-                div { class: "t", b { "Install MITM certificate" }
-                    small { "Android only · user confirmation · works in apps that trust user CAs" } }
-                svg { class: "chev", view_box: "0 0 24 24", path { d: "M9 18l6-6-6-6" } }
+                "Install MITM CA"
             }
-            if !note().is_empty() { small { class: "nwarn", "{note()}" } }
+            if !note().is_empty() { small { class: "nwarn", style: "padding-left:0", "{note()}" } }
         }
     }
 }
@@ -1667,17 +1667,16 @@ fn PsiphonBox() -> Element {
 }
 
 
-/// Settings -> "Relay" accordion (closed by default, was "Advanced"). Holds the relay picker - pick where the
+/// Settings -> "Relay" accordion (closed by default). Holds the relay picker - pick where the
 /// app's traffic leaves from: My network (normal) or a relay of your own on Railway / Vercel / Cloudflare
 /// Workers. A token is all it takes: the app starts Tor, deploys the relay through it, and from then on every
 /// engine runs through it (the update check excepted). See engine/relay/. Below that sit the network toggles
-/// (bypass .ir, Tor fallback, scanner, log, connect on launch) - grouped in here instead of their own
-/// always-visible block.
+/// (bypass .ir, Tor fallback, scanner, log, connect on launch) - those live in the separate Advanced accordion.
 #[component]
-fn AdvancedBox() -> Element {
+fn RelayBox() -> Element {
     use engine::relay::{self, deploy, Mode};
     let ctx: Ctx = use_context();
-    let mut prefs = ctx.prefs;
+    let prefs = ctx.prefs;
     let mut open = use_signal(|| false);
     let mut menu = use_signal(|| false);
     let mut token = use_signal(String::new);
@@ -1923,7 +1922,30 @@ fn AdvancedBox() -> Element {
                         small { class: "nwarn", style: "padding-left:0",
                             "Only this device can use the relay (see id, at the bottom of Settings). The update check never goes through it." }
                     }
-                    div { class: "grp", style: "margin-top:14px",
+                }
+            }
+        }
+    }
+}
+
+/// Settings -> "Advanced" accordion (closed by default): the network toggles and the Scan / Log tabs.
+#[component]
+fn AdvancedBox() -> Element {
+    use engine::relay::Mode;
+    let ctx: Ctx = use_context();
+    let prefs = ctx.prefs;
+    let mut open = use_signal(|| false);
+    let p = prefs();
+    let mine = p.relay == Mode::Mine;
+    rsx! {
+        div { class: if open() { "grp acc open rise" } else { "grp acc rise" }, style: "--d:2",
+            button { class: "li", onclick: move |_| { let o = open(); open.set(!o); },
+                div { class: "t", b { "Advanced" } small { "Network options, scanner, log" } }
+                div { class: "val", svg { class: "chev", view_box: "0 0 24 24", path { d: "M6 9l6 6 6-6" } } }
+            }
+            if open() {
+                div { class: "accb",
+                    div { class: "grp", style: "margin-top:10px",
                         Row { title: "Bypass .ir sites", sub: "Iranian websites connect directly (system proxy mode only)", on: p.bypass_ir,
                             onclick: move |_| { let mut n = prefs(); n.bypass_ir = !n.bypass_ir; prefs.set(n); save(n); } }
                         Row { title: "Connect via Tor", sub: "If Opera, VeePN, Firefox or Psiphon can't connect directly, start Tor to reach them (Psiphon then runs through Tor)", on: p.tor_fallback,

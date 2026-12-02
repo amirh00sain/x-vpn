@@ -1046,6 +1046,12 @@ pub fn mitm_install_ca() -> Result<(), String> {
     mitm::install_request(&store::Store::open())
 }
 
+/// Android: whether the MITM CA is installed in the user trust store (None = unknown / no CA yet).
+#[allow(dead_code)]
+pub fn mitm_ca_installed() -> Option<bool> {
+    mitm::ca_installed(&store::Store::open())
+}
+
 pub fn psiphon_front() -> PsiphonFront {
     aether::Front::load(&store::Store::open())
 }

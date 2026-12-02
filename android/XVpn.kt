@@ -4,13 +4,18 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
+import android.provider.Settings
+import android.widget.Toast
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -38,23 +43,83 @@ object XVpn {
     @JvmStatic fun permissionState(): Int = permission
 
     /**
-     * Opens Android's own "Install certificate" dialog for the MITM CA. No root:
-     * the user grants it in system UI. The CA lands in the *user* trust store —
-     * apps that opt into user CAs (and browsers) then accept our leaf certificates.
+     * Installs the MITM CA into the *user* trust store (no root; the user always confirms in system UI).
+     *  - Android 10 and older: KeyChain's install screen takes the certificate straight from the intent
+     *    (the extra is "CERT"; the old literal "x509" was ignored, so the screen asked for a name and then
+     *    reported "certificate not installed").
+     *  - Android 11+: the system refuses CA installs from an intent. So the .crt is saved to Downloads and
+     *    the Security settings open; the user picks Install a certificate > CA certificate > the file.
      */
     @JvmStatic fun installCa(ctx: Context, name: String, der: ByteArray) {
         caState = 0
         try {
-            val i = Intent(ctx, CaInstallActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            i.putExtra("name", name)
-            i.putExtra("der", der)
-            ctx.startActivity(i)
+            if (Build.VERSION.SDK_INT >= 30) {
+                val where = saveCaToDownloads(ctx, der)
+                openCaSettings(ctx, where)
+                caState = 1
+            } else {
+                val i = Intent(ctx, CaInstallActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                i.putExtra("name", name)
+                i.putExtra("der", der)
+                ctx.startActivity(i)
+            }
         } catch (e: Exception) {
-            // e.g. no CertInstaller app on this ROM, or (should no longer happen) the activity
-            // missing from the manifest. Report cleanly instead of throwing across the JNI boundary.
             lastError = e.message ?: e.toString()
             caState = -1
         }
+    }
+
+    /** Writes the CA to Downloads/X-VPN-MITM-CA.crt (MediaStore, no storage permission) and returns a label. */
+    private fun saveCaToDownloads(ctx: Context, der: ByteArray): String {
+        val file = "X-VPN-MITM-CA.crt"
+        val res = ctx.contentResolver
+        val dl = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        // drop an older copy so the picker shows exactly one file
+        try {
+            res.delete(dl, "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND ${MediaStore.MediaColumns.OWNER_PACKAGE_NAME}=?",
+                arrayOf(file, ctx.packageName))
+        } catch (_: Exception) {}
+        val v = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, file)
+            put(MediaStore.MediaColumns.MIME_TYPE, "application/x-x509-ca-cert")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+        }
+        val uri = res.insert(dl, v) ?: throw IllegalStateException("Could not save the certificate to Downloads")
+        res.openOutputStream(uri)?.use { it.write(der) } ?: throw IllegalStateException("Could not write the certificate")
+        return "Downloads/$file"
+    }
+
+    private fun openCaSettings(ctx: Context, where: String) {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            Toast.makeText(ctx,
+                "Saved to $where. Settings > Install a certificate > CA certificate > pick it (name: X-VPN MITM CA).",
+                Toast.LENGTH_LONG).show()
+        }
+        val tries = listOf(
+            Intent("com.android.settings.TRUSTED_CREDENTIALS_USER"),
+            Intent(Settings.ACTION_SECURITY_SETTINGS),
+            Intent(Settings.ACTION_SETTINGS),
+        )
+        for (i in tries) {
+            try { ctx.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return } catch (_: Exception) {}
+        }
+        throw IllegalStateException("Could not open Android settings")
+    }
+
+    /** True when a certificate equal to `der` sits in the user trust store. */
+    @JvmStatic fun isCaInstalled(der: ByteArray): Boolean {
+        return try {
+            val ks = java.security.KeyStore.getInstance("AndroidCAStore")
+            ks.load(null, null)
+            val en = ks.aliases()
+            while (en.hasMoreElements()) {
+                val a = en.nextElement()
+                if (!a.startsWith("user:")) continue
+                val c = ks.getCertificate(a) ?: continue
+                if (c.encoded.contentEquals(der)) return true
+            }
+            false
+        } catch (_: Exception) { false }
     }
 
     @JvmStatic fun caInstallState(): Int = caState
@@ -273,9 +338,8 @@ class CaInstallActivity : Activity() {
         try {
             val i = android.security.KeyChain.createInstallIntent()
             i.putExtra(android.security.KeyChain.EXTRA_NAME, name)
-            // KeyChain.EXTRA_X509 was removed from newer public SDKs; the key the
-            // system installer reads is the literal "x509" (same value as the old constant).
-            if (der != null) i.putExtra("x509", der)
+            // The system installer reads the certificate from "CERT" (KeyChain.EXTRA_CERTIFICATE).
+            if (der != null) i.putExtra(android.security.KeyChain.EXTRA_CERTIFICATE, der)
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             startActivityForResult(i, 2)
         } catch (e: Exception) {
