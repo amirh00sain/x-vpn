@@ -1933,7 +1933,7 @@ fn RelayBox() -> Element {
 fn AdvancedBox() -> Element {
     use engine::relay::Mode;
     let ctx: Ctx = use_context();
-    let prefs = ctx.prefs;
+    let mut prefs = ctx.prefs;
     let mut open = use_signal(|| false);
     let p = prefs();
     let mine = p.relay == Mode::Mine;
