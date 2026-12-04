@@ -222,8 +222,8 @@ fn main() {
         use dioxus::desktop::{Config, LogicalSize, WindowBuilder, WindowCloseBehaviour};
         dioxus::LaunchBuilder::desktop()
             .with_cfg(
-                // Closing the window hides it; while the VPN is on the app keeps running (tray icon). With the VPN off
-                // a hidden window means the app is done, see `use_desktop`.
+                // Closing the window hides it; the app keeps running in the tray (VPN on or off). Only without a
+                // usable tray does a hidden window with the VPN off end the app, see `use_desktop`.
                 Config::new().with_menu(None).with_close_behaviour(WindowCloseBehaviour::WindowHides).with_window(
                     WindowBuilder::new()
                         .with_title("X VPN")
@@ -446,6 +446,8 @@ fn use_desktop(ctx: Ctx) {
         .ok()
     });
     use_tray_menu_event_handler(move |ev| ipc::push(ev.id.0.clone()));
+    // The tray icon was created (on Linux it also needs a StatusNotifier host, see `TRAY_HOST`).
+    let tray_created = _tray.is_some();
 
     use_future(move || async move {
         ipc::serve().await;
@@ -464,7 +466,7 @@ fn use_desktop(ctx: Ctx) {
         }
     });
 
-    // Closing the window only hides it. Connected: keep running in the background. VPN off + hidden: nothing left to do.
+    // Closing the window only hides it and the app stays in the tray. Without a usable tray, VPN off + hidden: nothing left to do.
     // Without a tray host (Hyprland without a bar's tray module) nothing could bring a hidden window back, so a
     // notification says how; the tray host is re-checked every few seconds (a bar started later is picked up, the
     // appindicator library attaches to it by itself).
@@ -485,7 +487,13 @@ fn use_desktop(ctx: Ctx) {
             }
             let visible = dioxus::desktop::window().is_visible();
             let status = *ctx.status.peek();
-            if status == Status::Off && !visible {
+            // With a working tray icon the app stays there (VPN on or off) until "Quit". Only when nothing could
+            // bring the hidden window back (no tray icon / no tray host) does a hidden window with the VPN off end it.
+            #[cfg(target_os = "linux")]
+            let tray_ok = tray_created && TRAY_HOST.load(std::sync::atomic::Ordering::Relaxed);
+            #[cfg(not(target_os = "linux"))]
+            let tray_ok = tray_created;
+            if status == Status::Off && !visible && !tray_ok {
                 ipc::cleanup();
                 std::process::exit(0);
             }

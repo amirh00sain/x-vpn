@@ -14,6 +14,7 @@ const MANIFEST_ADDITIONS: &str = r#"        <service
             android:name="dev.dioxus.main.XVpnService"
             android:permission="android.permission.BIND_VPN_SERVICE"
             android:stopWithTask="false"
+            android:foregroundServiceType="systemExempted"
             android:exported="false">
             <intent-filter>
                 <action android:name="android.net.VpnService" />
@@ -205,6 +206,9 @@ fn set_app_label(manifest: &Path, res: &Path) {
     }
 }
 
+/// Foreground service (persistent "VPN is on" notification) so Android does not kill the VPN in the background.
+const FGS_PERMISSIONS: &str = "    <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE\" />\n    <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED\" />\n    <uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\" />\n    ";
+
 const INSTALL_PERMISSION: &str = "    <uses-permission android:name=\"android.permission.REQUEST_INSTALL_PACKAGES\" />\n    ";
 
 fn patch_manifest(path: &Path) {
@@ -219,6 +223,13 @@ fn patch_manifest(path: &Path) {
             patched = patched.replacen("<application", &format!("{INSTALL_PERMISSION}<application"), 1);
         } else {
             warn("no <application> in AndroidManifest.xml; update permission not added");
+        }
+    }
+    if !patched.contains("FOREGROUND_SERVICE_SYSTEM_EXEMPTED") {
+        if patched.contains("<application") {
+            patched = patched.replacen("<application", &format!("{FGS_PERMISSIONS}<application"), 1);
+        } else {
+            warn("no <application> in AndroidManifest.xml; foreground-service permissions not added");
         }
     }
     if !patched.contains("android.hardware.touchscreen") {

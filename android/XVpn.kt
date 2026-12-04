@@ -2,6 +2,9 @@ package dev.dioxus.main
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ContentValues
@@ -127,7 +130,10 @@ object XVpn {
     @JvmStatic fun start(ctx: Context) {
         lastError = ""
         close()
-        ctx.startService(Intent(ctx, XVpnService::class.java))
+        val i = Intent(ctx, XVpnService::class.java)
+        // The service promotes itself to a foreground service (persistent notification), so Android keeps the
+        // process, and with it Tor / the tunnel, alive when the app is closed or in the background.
+        if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
     }
 
     @JvmStatic fun stop(ctx: Context) {
@@ -270,7 +276,38 @@ object XVpn {
 }
 
 class XVpnService : VpnService() {
+    private fun goForeground() {
+        try {
+            val chId = "xvpn_status"
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= 26) {
+                nm.createNotificationChannel(NotificationChannel(chId, "VPN status", NotificationManager.IMPORTANCE_LOW))
+            }
+            val launch = packageManager.getLaunchIntentForPackage(packageName)
+            val open = if (launch != null) {
+                PendingIntent.getActivity(this, 0, launch,
+                    PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0))
+            } else null
+            val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, chId) else Notification.Builder(this)
+            b.setContentTitle("X VPN")
+                .setContentText("VPN is on. Tap to open.")
+                .setSmallIcon(applicationInfo.icon)
+                .setOngoing(true)
+                .setContentIntent(open)
+            val n = b.build()
+            if (Build.VERSION.SDK_INT >= 34) {
+                // FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED (VPN apps), same type as in the manifest
+                startForeground(1, n, 1024)
+            } else {
+                startForeground(1, n)
+            }
+        } catch (e: Exception) {
+            XVpn.setError("notification: " + (e.message ?: e.toString()))
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        goForeground()
         try {
             val b = Builder()
                 .setSession("X VPN")
@@ -295,23 +332,35 @@ class XVpnService : VpnService() {
 
     override fun onRevoke() {
         XVpn.close()
+        stopForeground(true)
         stopSelf()
     }
 
     override fun onDestroy() {
         XVpn.close()
+        try { stopForeground(true) } catch (_: Exception) {}
         super.onDestroy()
     }
 }
 
 /** Transparent activity that shows Android's "Connection request" dialog and reports the answer. */
 class VpnPermissionActivity : Activity() {
+    /** Android 13+: the persistent "VPN is on" notification needs POST_NOTIFICATIONS. True = a dialog is shown. */
+    private fun askNotifications(): Boolean {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 3)
+            return true
+        }
+        return false
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val intent = VpnService.prepare(this)
         if (intent == null) {
             XVpn.setPermission(true)
-            finish()
+            if (!askNotifications()) finish()
         } else {
             startActivityForResult(intent, 1)
         }
@@ -320,6 +369,12 @@ class VpnPermissionActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         XVpn.setPermission(resultCode == RESULT_OK)
+        if (resultCode == RESULT_OK && askNotifications()) return
+        finish()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         finish()
     }
 }

@@ -83,7 +83,7 @@ Limits: the relay is a TCP gateway, so UDP-based transports (WireGuard, MASQUE h
 
 **Home screen.** While connected you see your public IP (the exit address, not yours), live download and upload speed, and, for Opera, VeePN and Firefox, a row of location chips. Tap one to switch exit country on the spot. The sun/moon button flips between dark and light themes.
 
-**Tray and window.** Closing the window hides it while the VPN is up. A second launch never opens a second copy; it just sends its command to the first.
+**Tray and window.** Closing the window hides it and the app stays in the tray (VPN on or off) until you pick Quit. On Android a persistent notification keeps the VPN alive in the background. A second launch never opens a second copy; it just sends its command to the first.
 
 **Command line.**
 
