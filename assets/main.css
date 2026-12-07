@@ -401,18 +401,18 @@ button{transition:transform .5s var(--bounce),background-color .3s,opacity .3s}
 .ropt.on{background:rgba(var(--ov),.1)}.ropt.on .tick{opacity:1}
 .ropt:active{background:rgba(var(--ov),.16)}
 
-/* Install MITM CA — centered iOS-style prominent capsule button (filled, SF-like weight, press = scale + dim) */
-.cabox{display:flex;flex-direction:column;align-items:center;gap:8px;padding:6px 16px 2px;margin:0}
-/* Sits right under the Type selector: pull it up into that 14px gap instead of adding its own */
-.grp.sel + .cabox{margin-top:-12px}
-.cabtn{display:inline-flex;align-items:center;justify-content:center;gap:9px;min-height:48px;padding:0 28px;border:0;border-radius:999px;
-  background:var(--green);color:var(--onacc);font:inherit;font-size:16px;font-weight:600;letter-spacing:-.2px;cursor:pointer;
-  box-shadow:0 1px 0 rgba(255,255,255,.22) inset,0 6px 18px -6px rgba(var(--glow-b),.55);
+/* Install MITM CA: small capsule button, centered horizontally and vertically between the Type selector and the
+   next card. The Type group already leaves 14px below it, so the box adds the same 14px below itself. */
+.cabox{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;width:100%;box-sizing:border-box;padding:0 16px;margin:0 0 14px}
+.cabtn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:34px;padding:0 16px;border:0;border-radius:999px;
+  background:var(--green);color:var(--onacc);font:inherit;font-size:13.5px;font-weight:600;letter-spacing:-.1px;cursor:pointer;
+  box-shadow:0 1px 0 rgba(255,255,255,.22) inset,0 4px 12px -6px rgba(var(--glow-b),.55);
   transition:transform .35s var(--bounce),opacity .2s,filter .2s;will-change:transform}
 .cabtn:active{transform:scale(.95);opacity:.82}
 .cabtn:focus-visible{outline:3px solid rgba(var(--glow-b),.45);outline-offset:3px}
-.cab-ic{width:20px;height:20px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.cab-ic{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .cab-note{padding:0!important;text-align:center}
+:root[data-style=teal] .cabox{margin-bottom:12px}
 
 /* Firefox sign-in: compact iOS-style buttons (primary = filled, tint = neutral, danger = red tint) */
 .fx{display:flex;flex-direction:column}

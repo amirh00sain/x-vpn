@@ -352,10 +352,22 @@ fn set_aether_mode(ctx: Ctx, m: AetherProto) {
     }
 }
 
+/// Changes the engine type (Settings drop-down and the tray's Type menu): saves it and drops the old error, so Home
+/// never keeps showing a failure that belongs to the previous type.
+fn set_kind(ctx: Ctx, k: Kind) {
+    let (mut prefs, mut msg) = (ctx.prefs, ctx.msg);
+    let mut n = *prefs.peek();
+    n.kind = k;
+    prefs.set(n);
+    save(n);
+    if *ctx.status.peek() == Status::Off {
+        msg.set(Msg::None);
+    }
+}
+
 /// One command from the tray menu, the command line or a second launch (see ipc.rs).
 #[cfg(feature = "desktop")]
 fn run_cmd(ctx: Ctx, cmd: &str) {
-    let mut prefs = ctx.prefs;
     let status = *ctx.status.peek();
     match cmd {
         "show" => {
@@ -388,10 +400,8 @@ fn run_cmd(ctx: Ctx, cmd: &str) {
         }
         c => {
             if let Some(k) = c.strip_prefix("type:").and_then(Kind::parse) {
-                let mut n = prefs();
-                n.kind = k;
-                prefs.set(n);
-                save(n);
+                applog::info("app", format!("Type set to {} (tray / command)", k.name()));
+                set_kind(ctx, k);
             }
         }
     }
@@ -1314,7 +1324,7 @@ fn Row(
 #[component]
 fn SettingsTab() -> Element {
     let ctx: Ctx = use_context();
-    let mut prefs = ctx.prefs;
+    let prefs = ctx.prefs;
     let p = prefs();
 
     let mut open = use_signal(|| false);
@@ -1341,7 +1351,7 @@ fn SettingsTab() -> Element {
                         div { class: "gmenu", role: "listbox",
                             for k in Kind::ALL.into_iter().filter(|k| *k != Kind::Direct || p.relay != engine::relay::Mode::Mine) {
                                 button { key: "{k.name()}", class: if p.kind == k { "gopt on" } else { "gopt" }, role: "option",
-                                    onclick: move |_| { let mut n = prefs(); n.kind = k; prefs.set(n); save(n); open.set(false); },
+                                    onclick: move |_| { set_kind(ctx, k); open.set(false); },
                                     div { class: "t", b { "{k.name()}" } small { "{k.blurb()}" } }
                                     svg { class: "tick", view_box: "0 0 24 24", path { d: "M5 12.5l4.5 4.5L19 7.5" } }
                                 }

@@ -137,6 +137,13 @@ impl Instance {
         ];
         #[cfg(windows)]
         args.push("--block-outside-dns".into());
+        // Linux / macOS: openvpn's own output goes to a file (the Windows launch script does the same), so a
+        // failed start can say WHY instead of only "exit status 1".
+        #[cfg(unix)]
+        {
+            args.push("--log".into());
+            args.push(dir.join("ovpn.log").display().to_string());
+        }
         let has_creds = !cfg.user.trim().is_empty();
         if has_creds {
             let auth = dir.join("auth.txt");
@@ -286,7 +293,14 @@ fn start_failed_msg(st: std::process::ExitStatus, dir: &Path) -> String {
 
 #[cfg(not(windows))]
 fn start_failed_msg(st: std::process::ExitStatus, dir: &Path) -> String {
-    format!("OpenVPN didn't start ({st}): administrator permission denied, or the binary failed{}", log_tail(dir))
+    let log = log_tail(dir);
+    match st.code() {
+        // pkexec: 126 = not authorized / prompt dismissed, 127 = authentication failed
+        Some(126) | Some(127) => "OpenVPN needs administrator rights: approve the password prompt and try again".to_string(),
+        // openvpn itself ran and failed: its log says why
+        _ if !log.is_empty() => format!("OpenVPN didn't start ({st}){log}"),
+        _ => format!("OpenVPN didn't start ({st}): the binary failed before it could log anything (is openvpn installed?)"),
+    }
 }
 
 fn tail(s: &str) -> String {
