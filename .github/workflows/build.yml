@@ -284,6 +284,47 @@ jobs:
         run: sed -i -E '0,/^version = ".*"/s//version = "${{ needs.meta.outputs.version }}"/' Cargo.toml
       - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: "17" }
+      # dx generates its own Gradle project (google() + mavenCentral()), so every run pulls the whole Android Gradle
+      # Plugin dependency tree from repo.maven.apache.org - which answers GitHub runner IPs with 429 Too Many Requests.
+      # 1) cache ~/.gradle so most runs download nothing, 2) a global init script points Maven Central at Google's
+      # mirror (a full copy of Maven Central), 3) Gradle retries transient HTTP errors with backoff.
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-dx${{ env.DX_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-dx${{ env.DX_VERSION }}-
+            gradle-${{ runner.os }}-
+      - name: Gradle - Maven Central mirror + retries
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/maven-mirror.gradle <<'EOF'
+          def MIRROR = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def fix = { RepositoryHandler repos ->
+              repos.configureEach { r ->
+                  if (r instanceof MavenArtifactRepository && r.url.toString().contains('repo.maven.apache.org')) {
+                      r.url = MIRROR
+                  }
+              }
+          }
+          beforeSettings { s ->
+              fix(s.pluginManagement.repositories)
+              fix(s.dependencyResolutionManagement.repositories)
+          }
+          allprojects {
+              fix(buildscript.repositories)
+              fix(repositories)
+          }
+          EOF
+          cat >> ~/.gradle/gradle.properties <<'EOF'
+          org.gradle.internal.repository.max.retries=8
+          org.gradle.internal.repository.initial.backoff=2000
+          org.gradle.internal.http.connectionTimeout=60000
+          org.gradle.internal.http.socketTimeout=60000
+          EOF
       - name: NDK (the runner image already ships the Android SDK + sdkmanager)
         run: |
           # sdkmanager is not on PATH on the runner image; call it by full path
