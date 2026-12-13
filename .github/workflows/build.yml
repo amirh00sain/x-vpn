@@ -50,7 +50,7 @@ jobs:
     needs: meta
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Set version
         shell: bash
         run: sed -i -E '0,/^version = ".*"/s//version = "${{ needs.meta.outputs.version }}"/' Cargo.toml
@@ -189,14 +189,14 @@ jobs:
           mkdir -p dist
           ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool --no-appstream "$APPDIR" dist/XVPN-x86_64.AppImage
           ls -la dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with: { name: appimage, path: dist/* }
 
   windows:
     needs: meta
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Set version
         shell: bash
         run: sed -i -E '0,/^version = ".*"/s//version = "${{ needs.meta.outputs.version }}"/' Cargo.toml
@@ -271,18 +271,18 @@ jobs:
           mkdir -p dist
           cp "$(find target/dx -name 'x-vpn.exe' | head -n1)" dist/XVPN-portable.exe
           cp "$(find target/dx -name '*setup*.exe' | head -n1)" dist/XVPN-setup.exe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with: { name: windows, path: dist/* }
 
   android:
     needs: meta
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Set version
         shell: bash
         run: sed -i -E '0,/^version = ".*"/s//version = "${{ needs.meta.outputs.version }}"/' Cargo.toml
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: "17" }
       - name: NDK (the runner image already ships the Android SDK + sdkmanager)
         run: |
@@ -340,16 +340,37 @@ jobs:
           cp Cargo.toml Cargo.toml.orig
           if [ -n "$PATCH" ]; then printf '\n[patch.crates-io]\n%b' "$PATCH" >> Cargo.toml; fi
           tail -5 Cargo.toml
-          dx bundle --platform android --release --package-types apk --target armv7-linux-androideabi \
-            --no-default-features --features mobile
-          cp "$(find target/dx -name '*.apk' -newer Cargo.toml.orig | head -n1)" abi/armv7-linux-androideabi.apk
-          unzip -l abi/armv7-linux-androideabi.apk | grep -q 'lib/armeabi-v7a/' || { echo "no armeabi-v7a libs in the APK"; exit 1; }
+          # Keep dx's output in a file: a failure here has to say WHY in the annotation, not just
+          # "see the step log", otherwise this step only ever reports that something went wrong.
+          if ! dx bundle --platform android --release --package-types apk --target armv7-linux-androideabi \
+               --no-default-features --features mobile > arm32-build.log 2>&1; then
+            tail -n 60 arm32-build.log
+            echo "::error::armv7 build failed: $(grep -m1 -E '^error(\[|:)|^ *error\[' arm32-build.log || echo 'no error line, see the step log')"
+            exit 1
+          fi
+          tail -n 5 arm32-build.log
+          APK="$(find target/dx -name '*.apk' -newer Cargo.toml.orig | head -n1)"
+          if [ -z "$APK" ]; then
+            echo "dx finished but left no apk under target/dx:"; find target/dx -name '*.apk' | head
+            exit 1
+          fi
+          cp "$APK" abi/armv7-linux-androideabi.apk
+          if ! unzip -l abi/armv7-linux-androideabi.apk | grep -q 'lib/armeabi-v7a/'; then
+            echo "no armeabi-v7a libs in the APK; ABIs it does carry:"
+            unzip -l abi/armv7-linux-androideabi.apk | grep -oE 'lib/[^/]+/' | sort -u
+            exit 1
+          fi
       - name: Restore Cargo.toml
         if: always()
         run: |
           [ -f Cargo.toml.orig ] && mv Cargo.toml.orig Cargo.toml || true
           rm -rf target/dx patches
-          [ -f abi/armv7-linux-androideabi.apk ] || echo "::warning::32-bit ARM build failed: this APK will not install on 32-bit / most Android Go phones. See the 'APK for 32-bit ARM' step log."
+          # Only blame the 32-bit step when that step is the one that failed. If an earlier step failed
+          # (the 64-bit APK, for example), no armeabi-v7a APK exists either and the warning would name
+          # the wrong step.
+          if [ "${{ steps.arm32.outcome }}" = "failure" ] && [ ! -f abi/armv7-linux-androideabi.apk ]; then
+            echo "::warning::32-bit ARM build failed: this APK will not install on 32-bit / most Android Go phones. See the 'APK for 32-bit ARM' step log."
+          fi
       - name: Fetch Tor Expert Bundles for Android (tor + transports run from nativeLibraryDir)
         run: |
           for a in aarch64 x86_64 armv7; do
@@ -464,7 +485,7 @@ jobs:
           mkdir -p dist
           $BT/apksigner sign --ks ci.jks --ks-pass "pass:$KS_PASS" --key-pass "pass:$KEY_PASS" --ks-key-alias "$KEY_ALIAS" \
             --out dist/XVPN-universal.apk abi/universal-aligned.apk
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with: { name: android, path: dist/* }
 
   release:
@@ -473,7 +494,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions: { contents: write }
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with: { path: dist, merge-multiple: true }
       - uses: softprops/action-gh-release@v2
         with: { files: "dist/*", generate_release_notes: true, tag_name: "v${{ needs.meta.outputs.version }}", name: "X VPN ${{ needs.meta.outputs.version }}" }
