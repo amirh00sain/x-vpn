@@ -659,10 +659,16 @@ fn plan(store: &Store, scanner: bool, masque: bool, wg: bool, mode: AetherProto)
         }
     }
 
-    // Scan tab -> MASQUE -> Manual: the SNI the user entered (or the manual scan picked) goes first, on the saved h2 gateway.
+    // Scan tab -> MASQUE -> Manual: the SNI the user entered (or the manual scan picked) goes first, over the HTTP
+    // version picked there (h2 / h3) and on the saved gateway of that version.
     if scanner && allow_mq {
-        if let Some(sni) = scan::load_sni(store) {
-            let mut v = Variant::new(&format!("MASQUE h2 + SNI {sni}"), Proto::Masque, true, h2_pin.clone());
+        if let Some((sni, h2)) = scan::load_sni(store) {
+            let mut v = Variant::new(
+                &format!("MASQUE {} + SNI {sni}", if h2 { "h2" } else { "h3" }),
+                Proto::Masque,
+                h2,
+                if h2 { h2_pin.clone() } else { h3_pin.clone() },
+            );
             v.sni = Some(sni);
             out.insert(0, v);
         }

@@ -2,7 +2,8 @@
 //! prompt) and its log is read as it goes: every `candidate ok <ip:port> rtt=…` is a gateway that answered a
 //! real handshake. When Aether picks its best one (or the time is up) the process is killed and the fastest
 //! three of each kind are saved. MASQUE is scanned twice, over HTTP/3 (QUIC) and over HTTP/2 (TCP 443), because
-//! which of the two a network lets through is exactly what differs.
+//! which of the two a network lets through is exactly what differs. The Manual screen scans only the version picked
+//! there (h3 or h2) and Connect follows that choice for the SNI saved with it.
 //!
 //! Saved in `aether/endpoints.txt` as `<kind>\t<ms>\t<ip:port>` (kind = h3 | h2 | wg). Type "Aether" pins them
 //! when the scanner is on.
@@ -293,17 +294,25 @@ fn sni_file(store: &Store) -> std::path::PathBuf {
     dir(store).join("masque_sni.txt")
 }
 
-/// The SNI the user typed under MASQUE -> Manual (or that the manual SNI scan picked). `plan()` races it first.
-pub fn load_sni(store: &Store) -> Option<String> {
+/// The SNI the user typed under MASQUE -> Manual (or that the manual SNI scan picked) and the HTTP version it was
+/// saved with: `(name, h2)`. `plan()` races it first, over that version. The file holds `h2` or `h3` on its first line
+/// and the name on the second; one written before the choice existed holds only the name and means h2.
+pub fn load_sni(store: &Store) -> Option<(String, bool)> {
     let s = std::fs::read_to_string(sni_file(store)).ok()?;
-    let s = s.trim().to_string();
-    valid_sni(&s).then_some(s)
+    let mut lines = s.lines().map(str::trim).filter(|l| !l.is_empty());
+    let (h2, name) = match lines.next()? {
+        "h2" => (true, lines.next()?),
+        "h3" => (false, lines.next()?),
+        name => (true, name),
+    };
+    let name = name.to_string();
+    valid_sni(&name).then_some((name, h2))
 }
 
-fn save_sni(store: &Store, sni: Option<&str>) {
+fn save_sni(store: &Store, sni: Option<&str>, h2: bool) {
     match sni {
         Some(s) => {
-            let _ = std::fs::write(sni_file(store), s);
+            let _ = std::fs::write(sni_file(store), format!("{}\n{s}", if h2 { "h2" } else { "h3" }));
         }
         None => {
             let _ = std::fs::remove_file(sni_file(store));
@@ -339,11 +348,18 @@ pub fn manual_wg(text: &str) -> Result<ScanBest, String> {
     Ok(ScanBest { transport: Kind::Wg.label().into(), addr: a.to_string(), ms: 0 })
 }
 
+/// The saved endpoint list of the picked HTTP version: h2 = TCP 443, h3 = QUIC.
+fn list_mut(s: &mut Saved, h2: bool) -> &mut Vec<Found> {
+    if h2 { &mut s.h2 } else { &mut s.h3 }
+}
+
 /// MASQUE -> Manual. SNI and endpoint are both optional (at least one is needed):
 ///   * both          -> saved as they are, nothing is scanned;
-///   * SNI only      -> gateways are scanned (MASQUE h2, with this SNI) and the fastest ones saved;
+///   * SNI only      -> gateways are scanned with this SNI, over the picked HTTP version, and the fastest ones saved;
 ///   * endpoint only -> the endpoint is saved, then the SNI names of the pool are tried through it and the best one saved.
-pub async fn manual_masque(sni: &str, endpoint: &str, say: Say<'_>) -> Result<(ScanBest, String), String> {
+/// `h2` is the HTTP version picked under the SNI field (`true` = h2 / TCP 443, `false` = h3 / QUIC): the scan runs over
+/// it and it is saved with the SNI, so Connect follows the same choice.
+pub async fn manual_masque(sni: &str, endpoint: &str, h2: bool, say: Say<'_>) -> Result<(ScanBest, String), String> {
     cancel_prepare();
     let sni = sni.trim().to_ascii_lowercase();
     let sni: Option<String> = (!sni.is_empty()).then_some(sni);
@@ -375,25 +391,26 @@ pub async fn manual_masque(sni: &str, endpoint: &str, say: Say<'_>) -> Result<(S
         }
     }
     let mut saved = load(&store);
+    let kind = if h2 { Kind::H2 } else { Kind::H3 };
 
     match (ep, sni) {
         // both given: save, no scan
         (Some(ep), Some(sni)) => {
             let a = ep.to_string();
-            put_first(&mut saved.h3, &a);
-            put_first(&mut saved.h2, &a);
+            // only the picked version's list: that is the gateway Connect pins for this SNI
+            put_first(list_mut(&mut saved, h2), &a);
             save(&store, &saved);
-            save_sni(&store, Some(&sni));
-            Ok((ScanBest { transport: format!("MASQUE h2 + SNI {sni}"), addr: a, ms: 0 }, "saved by hand".into()))
+            save_sni(&store, Some(&sni), h2);
+            Ok((ScanBest { transport: format!("{} + SNI {sni}", kind.label()), addr: a, ms: 0 }, "saved by hand".into()))
         }
         // SNI only: scan for gateways that work with it
         (None, Some(sni)) => {
-            let list = scan_one(&store, Kind::H2, Duration::from_secs(55), Some(&sni), say).await?;
-            saved.h2 = list.clone();
+            let list = scan_one(&store, kind, Duration::from_secs(55), Some(&sni), say).await?;
+            *list_mut(&mut saved, h2) = list.clone();
             save(&store, &saved);
-            save_sni(&store, Some(&sni));
+            save_sni(&store, Some(&sni), h2);
             Ok((
-                ScanBest { transport: format!("MASQUE h2 + SNI {sni}"), addr: list[0].addr.clone(), ms: list[0].ms },
+                ScanBest { transport: format!("{} + SNI {sni}", kind.label()), addr: list[0].addr.clone(), ms: list[0].ms },
                 format!("{} gateways answered with SNI {sni}", list.len()),
             ))
         }
@@ -416,7 +433,7 @@ pub async fn manual_masque(sni: &str, endpoint: &str, say: Say<'_>) -> Result<(S
                     let a = a.clone();
                     set.spawn(async move {
                         let st = Store::open();
-                        let mut v = Variant::new(&format!("MASQUE h2 + SNI {n}"), Proto::Masque, true, Some(a));
+                        let mut v = Variant::new(&format!("{} + SNI {n}", kind.label()), Proto::Masque, h2, Some(a));
                         v.sni = Some(n.clone());
                         // the tunnel is dropped (killed) as soon as its ping is known
                         let r = run(&st, &v, port, 14, None).await.map(|i| i.ping_ms);
@@ -434,17 +451,17 @@ pub async fn manual_masque(sni: &str, endpoint: &str, say: Say<'_>) -> Result<(S
                     set.abort_all();
                     break;
                 }
-                say(format!("MASQUE h2 · SNI {tested}/{total} tested"));
+                say(format!("{} · SNI {tested}/{total} tested", kind.label()));
                 spawn_next(&mut set, &mut queue);
             }
             match best {
                 Some((n, ms)) => {
-                    save_sni(&store, Some(&n));
+                    save_sni(&store, Some(&n), h2);
                     sni_pool::record(&store, &n, true);
-                    Ok((ScanBest { transport: format!("MASQUE h2 + SNI {n}"), addr: a, ms }, format!("{tested} SNI names tested · {n} works")))
+                    Ok((ScanBest { transport: format!("{} + SNI {n}", kind.label()), addr: a, ms }, format!("{tested} SNI names tested · {n} works")))
                 }
                 None => Ok((
-                    ScanBest { transport: Kind::H2.label().into(), addr: a, ms: 0 },
+                    ScanBest { transport: kind.label().into(), addr: a, ms: 0 },
                     format!("endpoint saved · none of {tested} SNI names got through it"),
                 )),
             }
