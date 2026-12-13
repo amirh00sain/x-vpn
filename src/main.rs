@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod applog;
 mod engine;
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", not(any(target_os = "android", target_os = "ios"))))]
 mod ipc;
 mod platform;
 mod server;
@@ -79,7 +79,7 @@ window.xvThemeToggle=function(){
 })()"#;
 
 /// The tray icon (32x32 RGBA, from icons/32x32.png).
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", not(any(target_os = "android", target_os = "ios"))))]
 const TRAY_RGBA: &[u8] = include_bytes!("../icons/tray32.rgba");
 
 // Icons (Material "settings", Simple Icons Telegram / GitHub, musicxs "home")
@@ -305,7 +305,7 @@ fn main() {
     ensure_webview2();
     #[cfg(all(feature = "desktop", target_os = "linux"))]
     enter_appdir();
-    #[cfg(feature = "desktop")]
+    #[cfg(all(feature = "desktop", not(any(target_os = "android", target_os = "ios"))))]
     {
         // A copy is already running (tray / launcher action / second click): hand it the command and leave.
         let cmd = ipc::command_from_args();
@@ -318,7 +318,7 @@ fn main() {
         }
         ipc::push_list(&cmd);
     }
-    #[cfg(feature = "desktop")]
+    #[cfg(all(feature = "desktop", not(any(target_os = "android", target_os = "ios"))))]
     {
         use dioxus::desktop::{Config, LogicalSize, WindowBuilder, WindowCloseBehaviour};
         dioxus::LaunchBuilder::desktop()
@@ -334,13 +334,20 @@ fn main() {
             )
             .launch(App);
     }
-    #[cfg(not(feature = "desktop"))]
-    dioxus::launch(App);
+    #[cfg(any(not(feature = "desktop"), target_os = "android", target_os = "ios"))]
+    {
+        // A phone always takes the mobile launcher: `dioxus::launch` alone would pick the desktop platform whenever
+        // the desktop feature happens to be on as well, and that never runs on Android / iOS.
+        #[cfg(feature = "mobile")]
+        dioxus::LaunchBuilder::mobile().launch(App);
+        #[cfg(not(feature = "mobile"))]
+        dioxus::launch(App);
+    }
 }
 
 /// WebView2 keeps its profile next to the exe by default. Installed under Program Files that folder is read-only for
 /// a normal user, so the window stayed blank or the app quit right after install. Keep it in %LOCALAPPDATA% instead.
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", not(any(target_os = "android", target_os = "ios"))))]
 fn desktop_cfg(c: dioxus::desktop::Config) -> dioxus::desktop::Config {
     #[cfg(windows)]
     {
@@ -450,7 +457,7 @@ fn set_kind(ctx: Ctx, k: Kind) {
 }
 
 /// One command from the tray menu, the command line or a second launch (see ipc.rs).
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", not(any(target_os = "android", target_os = "ios"))))]
 fn run_cmd(ctx: Ctx, cmd: &str) {
     let status = *ctx.status.peek();
     match cmd {
@@ -539,7 +546,7 @@ fn hint_no_tray() {
 }
 
 /// A tray menu item was clicked (called from any thread). The same click can arrive by two routes: the second is dropped.
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", not(any(target_os = "android", target_os = "ios"))))]
 fn tray_click(id: &str) {
     use std::{sync::Mutex, time::{Duration, Instant}};
     static LAST: Mutex<Option<(String, Instant)>> = Mutex::new(None);
@@ -555,7 +562,7 @@ fn tray_click(id: &str) {
 
 /// Desktop only: tray icon (Show / Connect / Disconnect / Type / Quit), the single-instance command socket, and the
 /// background rule: closing the window only hides it; the app runs until "Quit" (tray, `x-vpn --quit`).
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", not(any(target_os = "android", target_os = "ios"))))]
 fn use_desktop(ctx: Ctx) {
     use dioxus::desktop::{
         muda::{Menu, MenuItem, PredefinedMenuItem, Submenu},
@@ -652,7 +659,7 @@ fn use_desktop(ctx: Ctx) {
     });
 }
 
-#[cfg(not(feature = "desktop"))]
+#[cfg(any(not(feature = "desktop"), target_os = "android", target_os = "ios"))]
 fn use_desktop(_: Ctx) {}
 
 fn slot(ctx: Ctx, i: usize) -> (Signal<ScanUi>, Signal<Option<ScanBest>>) {
@@ -694,7 +701,9 @@ fn start_scan(ctx: Ctx, i: usize) {
             }
         };
         let res = match i {
-            2 => engine::scan(&say).await.map(|s| (s.best, format!("{} tested · {} answered", s.tested, s.alive))),
+            2 => engine::scan(&say)
+                .await
+                .map(|s| (s.best, format!("{} tested · {} connected", s.tested, s.confirmed))),
             0 => engine::scan_aether(AScan::Wg, &say).await,
             _ => engine::scan_aether(AScan::Masque, &say).await,
         };
@@ -713,9 +722,10 @@ fn start_scan(ctx: Ctx, i: usize) {
 }
 
 /// Scan tab -> "⋯" -> Manual -> Save. `a` is the Tor bridge line(s), the WireGuard endpoint or the MASQUE endpoint;
-/// `sni` is only used by MASQUE. Tor and WireGuard are just saved (nothing to test); MASQUE scans for whichever of
-/// SNI / endpoint is missing, so that one needs the normal connection like any scan.
-fn start_manual(ctx: Ctx, i: usize, a: String, sni: String) {
+/// `sni` and `h2` are only used by MASQUE (`h2` = scan and save over HTTP/2 rather than HTTP/3, picked under the SNI
+/// field). Tor and WireGuard are just saved (nothing to test); MASQUE scans for whichever of SNI / endpoint is missing,
+/// so that one needs the normal connection like any scan.
+fn start_manual(ctx: Ctx, i: usize, a: String, sni: String, h2: bool) {
     let status = ctx.status;
     let (mut scan, mut best) = slot(ctx, i);
     if matches!(*scan.peek(), ScanUi::Busy(_)) {
@@ -753,7 +763,7 @@ fn start_manual(ctx: Ctx, i: usize, a: String, sni: String) {
                 sc.set(ScanUi::Busy(s));
             }
         };
-        let res = engine::manual_masque(sni, a, &say).await;
+        let res = engine::manual_masque(sni, a, h2, &say).await;
         if SCAN_GEN.load(Ordering::SeqCst) != gen {
             return;
         }
@@ -1475,7 +1485,7 @@ fn ScanTab() -> Element {
         if dlg() {
             ManualDlg {
                 i,
-                onsave: move |(a, b): (String, String)| { dlg.set(false); start_manual(ctx, i, a, b); },
+                onsave: move |(a, b, h2): (String, String, bool)| { dlg.set(false); start_manual(ctx, i, a, b, h2); },
                 onclose: move |_| dlg.set(false),
             }
         }
@@ -1495,17 +1505,19 @@ fn ScanTab() -> Element {
     }
 }
 
-/// Scan tab -> "⋯" -> Manual. `i`: 0 WireGuard (endpoint), 1 MASQUE (SNI + endpoint, both optional), 2 Tor (bridge lines).
-/// `onsave` gets (endpoint or bridge lines, SNI).
+/// Scan tab -> "⋯" -> Manual. `i`: 0 WireGuard (endpoint), 1 MASQUE (SNI + endpoint, both optional, plus the
+/// HTTP version), 2 Tor (bridge lines). `onsave` gets (endpoint or bridge lines, SNI, h2).
 #[component]
-fn ManualDlg(i: usize, onsave: EventHandler<(String, String)>, onclose: EventHandler<()>) -> Element {
+fn ManualDlg(i: usize, onsave: EventHandler<(String, String, bool)>, onclose: EventHandler<()>) -> Element {
     let mut a = use_signal(String::new);
     let mut sni = use_signal(String::new);
+    // MASQUE only: scan over h3 (QUIC) or h2 (TCP 443). h2 is what this screen always used, so it stays the default.
+    let mut h2 = use_signal(|| true);
     let (title, help) = match i {
         0 => ("WireGuard · Manual", "Enter a WireGuard endpoint. It is saved as the working one and Connect uses it."),
         1 => (
             "MASQUE · Manual",
-            "SNI and endpoint are both optional. Give one and the other is scanned for; give both and they are saved as they are.",
+            "SNI and endpoint are both optional. Give one and the other is scanned for; give both and they are saved as they are. h3 / h2 under the SNI field is the HTTP version the scan and the saved setup use.",
         ),
         _ => ("Tor · Manual", "Paste one or more bridge lines. The first one is used, the others are its fail-over."),
     };
@@ -1523,6 +1535,14 @@ fn ManualDlg(i: usize, onsave: EventHandler<(String, String)>, onclose: EventHan
                         input { r#type: "text", placeholder: "SNI (optional), e.g. www.cloudflare.com", value: "{sni}", spellcheck: false,
                             oninput: move |e| sni.set(e.value()) }
                     }
+                    // Which HTTP version MASQUE is scanned with: h3 rides QUIC (UDP 443), h2 rides TCP 443, and which
+                    // one a network lets through is exactly what differs. The scan and the saved setup both use it.
+                    div { class: "amode", role: "radiogroup", aria_label: "MASQUE HTTP version",
+                        button { class: if h2() { "" } else { "on" }, role: "radio",
+                            onclick: move |_| h2.set(false), "h3" }
+                        button { class: if h2() { "on" } else { "" }, role: "radio",
+                            onclick: move |_| h2.set(true), "h2" }
+                    }
                 }
                 div { class: "addrow",
                     input { r#type: "text", spellcheck: false, value: "{a}",
@@ -1532,7 +1552,7 @@ fn ManualDlg(i: usize, onsave: EventHandler<(String, String)>, onclose: EventHan
             }
             div { class: "addrow",
                 button { class: "fxb tint", style: "flex:1", onclick: move |_| onclose.call(()), "Cancel" }
-                button { class: "fxb pri", style: "flex:1", onclick: move |_| onsave.call((a(), sni())), "Save" }
+                button { class: "fxb pri", style: "flex:1", onclick: move |_| onsave.call((a(), sni(), h2())), "Save" }
             }
         }
     }

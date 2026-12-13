@@ -777,7 +777,12 @@ async fn scan_impl(say: Say<'_>) -> Result<ScanSummary, String> {
         say(s.into());
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     }
-    Ok(ScanSummary { best: ScanBest { transport: "obfs4".into(), addr: "203.0.113.7:443".into(), ms: 142 }, tested: 240, alive: 19 })
+    Ok(ScanSummary {
+        best: ScanBest { transport: "obfs4".into(), addr: "203.0.113.7:443".into(), ms: 142 },
+        tested: 240,
+        alive: 19,
+        confirmed: 3,
+    })
 }
 
 /// Tests every bridge and saves the fastest. Runs on the engine runtime; `scan_cancel()` stops it.
@@ -1228,12 +1233,12 @@ pub fn manual_wg(text: &str) -> Result<ScanBest, String> {
     aether::scan::manual_wg(text)
 }
 
-/// Scan tab -> MASQUE -> Manual: SNI and/or endpoint (either may be empty, not both). What is missing is scanned for.
-/// `scan_cancel()` stops it.
-pub async fn manual_masque(sni: String, endpoint: String, say: &dyn Fn(String)) -> Result<(ScanBest, String), String> {
+/// Scan tab -> MASQUE -> Manual: SNI and/or endpoint (either may be empty, not both). What is missing is scanned for,
+/// over the HTTP version picked under the SNI field (`h2` = TCP 443, `false` = h3 / QUIC). `scan_cancel()` stops it.
+pub async fn manual_masque(sni: String, endpoint: String, h2: bool, say: &dyn Fn(String)) -> Result<(ScanBest, String), String> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let mut job = rt().spawn(async move {
-        aether::scan::manual_masque(&sni, &endpoint, &move |s: String| {
+        aether::scan::manual_masque(&sni, &endpoint, h2, &move |s: String| {
             let _ = tx.send(s);
         })
         .await
@@ -1333,9 +1338,20 @@ async fn launch_engine(kind: Kind, prefs: Prefs, store: &store::Store, say: Say<
             say("Preparing Tor…".into());
             let (paths, bundle_dir) = tor_paths(store).await?;
             // TUN mode can only keep Tor's own traffic out of the tunnel by destination IP (no Snowflake).
-            // Scanner on: use the bridge the Scan tab saved. Off: the usual automatic search.
+            // Scanner on: the bridge the Scan tab saved goes first, but only for `PINNED_LIMIT`: a scanned bridge that
+            // is slower than that (or dead) is dropped and the usual automatic search runs, exactly as with the scanner
+            // off. Off: the usual automatic search straight away.
             let (inst, bridge) = if prefs.scanner {
-                session::bootstrap_pinned(&paths, store, say).await?
+                match session::bootstrap_pinned(&paths, store, say, session::PINNED_LIMIT).await {
+                    Ok(Some(pinned)) => pinned,
+                    Ok(None) => {
+                        return Err("Scanner is on, but no bridge is saved yet. Open the Scan tab and tap Scan.".into())
+                    }
+                    Err(e) => {
+                        say(format!("Saved bridge: {e} · searching for another route…"));
+                        session::bootstrap(&paths, store, bundle_dir.as_deref(), tun_flag, say).await?
+                    }
+                }
             } else {
                 session::bootstrap(&paths, store, bundle_dir.as_deref(), tun_flag, say).await?
             };

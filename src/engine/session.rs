@@ -43,6 +43,8 @@ pub struct ScanSummary {
     pub best: ScanBest,
     pub tested: usize,
     pub alive: usize,
+    /// Bridges that also completed a full Tor connection during the scan. Only these are saved.
+    pub confirmed: usize,
 }
 
 fn describe(line: &str, ms: u64) -> Option<ScanBest> {
@@ -58,8 +60,18 @@ pub fn saved_best(store: &Store) -> Option<ScanBest> {
 /// At most this many obfs4 bridges are handshake-tested in one scan.
 const SCAN_MAX: usize = 2000;
 
+/// An answer is not a connection. An obfs4 handshake proves the transport is reachable and a TCP connect proves even
+/// less, but Tor must also accept the bridge's identity and build a circuit through it. So the fastest answers are
+/// confirmed with a real Tor bootstrap and only confirmed bridges are saved: what the Scan tab shows is exactly what
+/// Connect can use while the scanner is on.
+const CONFIRM_MAX: usize = 10; // fastest answers checked per scan
+const CONFIRM_PAR: usize = 5; // Tor instances started at once, one per candidate
+const CONFIRM_WANT: usize = 3; // confirmed bridges kept: the first is the pin, the next two fail over
+const CONFIRM_EACH: Duration = Duration::from_secs(35); // per round, for the whole batch
+
 /// Scan tab: refresh the bridge lists, test every bridge (obfs4 with a REAL handshake, webtunnel / plain bridges
-/// with a TCP connect), and save the fastest three (the fastest becomes the one Connect uses while the scanner is on).
+/// with a TCP connect), confirm the fastest answers with a real Tor connection, and save up to three confirmed ones
+/// (the fastest becomes the one Connect uses while the scanner is on).
 pub async fn scan(paths: &Paths, store: &Store, bundle_dir: Option<&Path>, say: Say<'_>) -> Result<ScanSummary, String> {
     // A scan a few minutes after the last one doesn't download everything again: the lists change slowly.
     let fresh = store.remote_age().map_or(false, |a| a < Duration::from_secs(10 * 60));
@@ -98,19 +110,91 @@ pub async fn scan(paths: &Paths, store: &Store, bundle_dir: Option<&Path>, say: 
     let (verified, plain) = tokio::join!(handshake, tcp);
 
     let alive = verified.len() + plain.len();
-    if !verified.is_empty() {
-        let lines: Vec<String> = verified.iter().take(30).map(|(b, _)| b.line.clone()).collect();
-        store.save_good(&lines); // the normal connect tests these first, too
-    }
     // A finished obfs4 handshake is stronger proof than a TCP connect, so verified bridges win.
     let pool = if verified.is_empty() { plain } else { verified };
     if pool.is_empty() {
         return Err(format!("None of the {tested} bridges answered. Check your internet or add fresh bridges."));
     }
-    let top: Vec<(u64, String)> = pool.iter().take(3).map(|(b, d)| (d.as_millis() as u64, b.line.clone())).collect();
+
+    // Answers are cheap, a connection is not: confirm the fastest answers with a real Tor bootstrap and save only
+    // those, so a bridge that passed a handshake but that Tor can't use never becomes the pinned route.
+    let cands: Vec<Bridge> = pool.iter().take(CONFIRM_MAX).map(|(b, _)| b.clone()).collect();
+    let confirmed = confirm(paths, store, cands, CONFIRM_EACH, CONFIRM_WANT, say).await;
+    if confirmed.is_empty() {
+        return Err(format!(
+            "{alive} bridge(s) answered, but none completed a Tor connection. Tap Scan again, or add fresh bridges."
+        ));
+    }
+    let lines: Vec<String> = confirmed.iter().map(|(b, _)| b.line.clone()).collect();
+    store.save_good(&lines); // the normal connect tests these first, too
+    let top: Vec<(u64, String)> =
+        confirmed.iter().map(|(b, d)| (d.as_millis() as u64, b.line.clone())).collect();
     store.save_scan(&top);
     let best = describe(&top[0].1, top[0].0).ok_or_else(|| "Internal error: bad bridge line".to_string())?;
-    Ok(ScanSummary { best, tested, alive })
+    Ok(ScanSummary { best, tested, alive, confirmed: confirmed.len() })
+}
+
+/// Starts one Tor per candidate, each with only that bridge (no fail-over that could hide a bad one), and keeps the
+/// ones that reach 100 %. This is the only check that matches what Connect needs, so a bridge that passes here works.
+/// Each round takes up to `CONFIRM_PAR` candidates and gets `each` to finish; reaching `want` confirmed bridges ends
+/// everything at once, so the usual case costs a single round.
+async fn confirm(
+    paths: &Paths,
+    store: &Store,
+    cands: Vec<Bridge>,
+    each: Duration,
+    want: usize,
+    say: Say<'_>,
+) -> Vec<(Bridge, Duration)> {
+    let mut out: Vec<(Bridge, Duration)> = Vec::new();
+    let mut queue = cands.into_iter();
+    let mut round = 0usize;
+    while out.len() < want {
+        let batch: Vec<Bridge> = queue.by_ref().take(CONFIRM_PAR).collect();
+        if batch.is_empty() {
+            break;
+        }
+        round += 1;
+        say(format!("Connecting through the {} fastest bridges, round {round}…", batch.len()));
+        let mut live: Vec<(Instance, Bridge, Instant)> = Vec::new();
+        for (n, b) in batch.into_iter().enumerate() {
+            let dir = store.data_dir(&format!("scan-{round}-{n}"));
+            store.seed_cache(&dir);
+            if let Ok(i) = tor::start(paths, &dir, Some(&b), &[]) {
+                live.push((i, b, Instant::now()));
+            }
+        }
+        if live.is_empty() {
+            break; // not one Tor could start for this batch (no PT binary, say): the next batch hits the same wall
+        }
+        let started = Instant::now();
+        loop {
+            let mut k = 0;
+            while k < live.len() {
+                if live[k].0.pct() >= 100 {
+                    let (i, b, t) = live.swap_remove(k);
+                    out.push((b, t.elapsed()));
+                    i.stop().await;
+                } else if !live[k].0.alive() {
+                    let (i, _, _) = live.swap_remove(k);
+                    i.stop().await;
+                } else {
+                    k += 1;
+                }
+            }
+            if live.is_empty() || out.len() >= want || started.elapsed() >= each {
+                break;
+            }
+            let best = live.iter().map(|(i, _, _)| i.pct()).max().unwrap_or(0);
+            say(format!("Connecting through a found bridge… {best}% · {} ready", out.len()));
+            sleep(Duration::from_millis(150)).await;
+        }
+        for (i, _, _) in live {
+            i.stop().await;
+        }
+    }
+    out.sort_by_key(|(_, d)| *d);
+    out
 }
 
 /// Scan tab -> Tor -> Manual: the user pastes one or more bridge lines. They are saved exactly like a scan result
@@ -148,11 +232,21 @@ pub fn save_manual(store: &Store, text: &str) -> Result<ScanBest, String> {
     describe(&ok[0].line, 0).ok_or_else(|| "Internal error: bad bridge line".to_string())
 }
 
+/// How long Connect follows the bridge the Scan tab saved before the normal automatic search takes over.
+pub const PINNED_LIMIT: Duration = Duration::from_secs(8);
+
 /// Scanner ON: Tor goes through the bridge the last scan saved (the next two are fail-over), nothing else is searched.
-pub async fn bootstrap_pinned(paths: &Paths, store: &Store, say: Say<'_>) -> Result<(Instance, Option<Bridge>), String> {
+/// `limit` caps the wait: a saved bridge that is slower than that is dropped and the caller runs the automatic search
+/// instead. `Ok(None)` = nothing is saved to pin.
+pub async fn bootstrap_pinned(
+    paths: &Paths,
+    store: &Store,
+    say: Say<'_>,
+    limit: Duration,
+) -> Result<Option<(Instance, Option<Bridge>)>, String> {
     let saved = store.load_scan();
     let Some((_, first)) = saved.first() else {
-        return Err("Scanner is on, but no bridge is saved yet. Open the Scan tab and tap Scan.".into());
+        return Ok(None);
     };
     let b = Bridge::parse(first)
         .filter(|b| b.sane())
@@ -166,12 +260,12 @@ pub async fn bootstrap_pinned(paths: &Paths, store: &Store, say: Say<'_>) -> Res
         .collect();
     tor::probe_extras(paths).await;
     say(format!("Connecting through the saved {} bridge…", b.transport));
-    match race(paths, store, "pin-", vec![(Some(b), backups)], Duration::from_secs(40), say).await {
+    match race(paths, store, "pin-", vec![(Some(b), backups)], limit, say).await {
         Some((inst, br)) => {
             save(store, &br);
-            Ok((inst, br))
+            Ok(Some((inst, br)))
         }
-        None => Err("The saved bridge didn't connect. Open the Scan tab and scan again.".into()),
+        None => Err(format!("the saved bridge didn't come up in {} s", limit.as_secs())),
     }
 }
 
