@@ -17,9 +17,12 @@ on:
 
 env:
   DX_VERSION: "0.7.10"
-  # Tor Expert Bundle (tor + lyrebird + pt_config.json with built-in bridges). Stable as of Nov 2026;
-  # bump when Tor Browser releases: https://download.torproject.org/tor/
-  TOR_BUNDLE: "16.0.3"
+  # Tor Expert Bundle (tor + lyrebird + pt_config.json with built-in bridges). Current stable: 16.0.4 (Dec 2026).
+  # dist.torproject.org only keeps the NEWEST release: when Tor Browser publishes a new one, the old version moves to
+  # archive.torproject.org and its dist URL answers 404 (that is what broke 16.0.3). The steps below therefore try dist
+  # first and archive second, so an older pin keeps working; still bump it now and then:
+  # https://www.torproject.org/download/tor/
+  TOR_BUNDLE: "16.0.4"
   # Aether (AGPL-3.0, run as a separate process) release to bundle: "latest" or a tag such as v2.4.0.
   # Its archives carry aether + pt/psiphon-tunnel-core. https://github.com/CluvexStudio/Aether/releases
   AETHER_VERSION: "latest"
@@ -65,8 +68,9 @@ jobs:
       - name: Fetch Tor Expert Bundle (embedded into the AppImage)
         run: |
           mkdir -p sidecar
-          curl -fL -o sidecar/tor-bundle.tar.gz \
-            "https://dist.torproject.org/torbrowser/$TOR_BUNDLE/tor-expert-bundle-linux-x86_64-$TOR_BUNDLE.tar.gz"
+          f="tor-expert-bundle-linux-x86_64-$TOR_BUNDLE.tar.gz"
+          curl -fL --retry 3 -o sidecar/tor-bundle.tar.gz "https://dist.torproject.org/torbrowser/$TOR_BUNDLE/$f" \
+            || curl -fL --retry 3 -o sidecar/tor-bundle.tar.gz "https://archive.torproject.org/tor-package-archive/torbrowser/$TOR_BUNDLE/$f"
           # list into a file first: `tar | head` makes tar print "write error" (harmless, but looks like a failure)
           tar -tzf sidecar/tor-bundle.tar.gz > /tmp/bundle.lst
           head -20 /tmp/bundle.lst
@@ -203,7 +207,12 @@ jobs:
       - name: Fetch Tor Expert Bundle (embedded into the exe)
         run: |
           New-Item -ItemType Directory -Force -Path sidecar | Out-Null
-          curl.exe -fL -o sidecar/tor-bundle.tar.gz "https://dist.torproject.org/torbrowser/$env:TOR_BUNDLE/tor-expert-bundle-windows-x86_64-$env:TOR_BUNDLE.tar.gz"
+          $f = "tor-expert-bundle-windows-x86_64-$env:TOR_BUNDLE.tar.gz"
+          curl.exe -fL --retry 3 -o sidecar/tor-bundle.tar.gz "https://dist.torproject.org/torbrowser/$env:TOR_BUNDLE/$f"
+          if ($LASTEXITCODE -ne 0) {
+            curl.exe -fL --retry 3 -o sidecar/tor-bundle.tar.gz "https://archive.torproject.org/tor-package-archive/torbrowser/$env:TOR_BUNDLE/$f"
+            if ($LASTEXITCODE -ne 0) { throw "Tor Expert Bundle $env:TOR_BUNDLE not found on dist or archive" }
+          }
       - name: Fetch Aether + Psiphon (embedded into the exe)
         shell: bash
         run: |
@@ -345,8 +354,9 @@ jobs:
         run: |
           for a in aarch64 x86_64 armv7; do
             mkdir -p tor-android/$a
-            if ! curl -fL -o tor-android/$a.tar.gz \
-              "https://dist.torproject.org/torbrowser/$TOR_BUNDLE/tor-expert-bundle-android-$a-$TOR_BUNDLE.tar.gz"; then
+            f="tor-expert-bundle-android-$a-$TOR_BUNDLE.tar.gz"
+            if ! curl -fL --retry 3 -o tor-android/$a.tar.gz "https://dist.torproject.org/torbrowser/$TOR_BUNDLE/$f" \
+              && ! curl -fL --retry 3 -o tor-android/$a.tar.gz "https://archive.torproject.org/tor-package-archive/torbrowser/$TOR_BUNDLE/$f"; then
               [ "$a" = armv7 ] && { echo "::warning::no 32-bit ARM Tor bundle"; continue; }
               exit 1
             fi
