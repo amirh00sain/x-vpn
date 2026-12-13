@@ -45,6 +45,9 @@ ndk-context = "0.1"
 # TUN fd -> Tor's SOCKS5 listener (virtual DNS, so names are resolved by the Tor exit)
 tun2proxy = "0.8"
 clap = { version = "4", features = ["derive"] }
+# Link fix for the same tun2proxy -> hickory-proto -> once_cell `critical-section` chain: the APK's libx_vpn.so
+# is a cdylib, so it has to carry the implementation itself instead of leaving the symbol undefined.
+critical-section = { version = "1.2", features = ["std"] }
 
 [features]
 default = ["desktop"]

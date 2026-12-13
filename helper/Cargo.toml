@@ -9,6 +9,14 @@ license = "MIT"
 tun2proxy = "0.8"
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "signal", "sync"] }
+# tun2proxy 0.8.7 -> hickory-proto 0.26 -> once_cell's `critical-section` backend. That backend calls
+# `_critical_section_1_0_acquire` / `_release`, and critical-section compiles NO implementation unless one is
+# selected by feature. tun2proxy is also built as a cdylib, so the missing symbols break the build itself:
+#   Windows: error LNK2019: unresolved external symbol _critical_section_1_0_acquire ... LNK1120: 2 unresolved externals
+#   Linux:   undefined reference to `_critical_section_1_0_acquire` (x-vpn-helper fails with exit code 101)
+# This line selects critical-section's std implementation (a global Mutex), which is what tun2proxy 0.8.8 did
+# upstream. Safe to keep after a bump to 0.8.8: it is the same dependency with the same feature.
+critical-section = { version = "1.2", features = ["std"] }
 
 [profile.release]
 opt-level = "s"
