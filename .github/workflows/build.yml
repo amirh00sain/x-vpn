@@ -1,0 +1,706 @@
+name: build
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "App version (e.g. 1.2.0) - becomes the version of every build"
+        required: true
+        type: string
+      release:
+        description: "Also publish a GitHub release v<version>"
+        required: false
+        default: false
+        type: boolean
+
+env:
+  DX_VERSION: "0.7.10"
+  # Tor Expert Bundle (tor + lyrebird + pt_config.json with built-in bridges). Current stable: 16.0.4 (Dec 2026).
+  # dist.torproject.org only keeps the NEWEST release: when Tor Browser publishes a new one, the old version moves to
+  # archive.torproject.org and its dist URL answers 404 (that is what broke 16.0.3). The steps below therefore try dist
+  # first and archive second, so an older pin keeps working; still bump it now and then:
+  # https://www.torproject.org/download/tor/
+  TOR_BUNDLE: "16.0.4"
+  # Aether (AGPL-3.0, run as a separate process) release to bundle: "latest" or a tag such as v2.4.0.
+  # Its archives carry aether + pt/psiphon-tunnel-core. https://github.com/CluvexStudio/Aether/releases
+  # Aether publishes no 32-bit Windows build, so the Windows x86 build ships without it.
+  AETHER_VERSION: "latest"
+  # Xray-core (MPL-2.0, run as a separate process) for the Custom type: "latest" or a tag such as v25.12.8.
+  XRAY_VERSION: "latest"
+  OPENVPN_VERSION: "2.6.14"
+  OPENVPN_BUILD: "I002"
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        env:
+          INPUT: ${{ inputs.version || github.ref_name }}
+        run: |
+          v="${INPUT#v}"
+          if ! echo "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
+            echo "Version '$v' must look like 1.2.3"; exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------- Linux: AppImage + .deb, x86_64 and arm64
+  linux:
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+            multiarch: x86_64-linux-gnu
+            tor: linux-x86_64
+            aether: linux-x86_64-musl
+            xray: Xray-linux-64.zip
+            deb_arch: amd64
+            goarch: amd64
+            mhr_re: 'linux.*(amd64|x86_64)'
+
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            multiarch: aarch64-linux-gnu
+            tor: linux-aarch64
+            aether: linux-aarch64-musl
+            xray: Xray-linux-arm64-v8a.zip
+            deb_arch: arm64
+            goarch: arm64
+            mhr_re: 'linux.*(arm64|aarch64)'
+
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set version
+        shell: bash
+        run: sed -i -E '0,/^version = ".*"/s//version = "${{ needs.meta.outputs.version }}"/' Cargo.toml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { key: "${{ matrix.arch }}" }
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            libxdo-dev libssl-dev librsvg2-dev patchelf file
+      # The prebuilt dx needs glibc 2.39, ubuntu-22.04 has 2.35 (and we want the AppImage built on the older glibc),
+      # so build dx here; rust-cache keeps ~/.cargo/bin, later runs skip this.
+      - name: Install dx
+        run: command -v dx && dx --version | grep -q "$DX_VERSION" || cargo install dioxus-cli --version $DX_VERSION --locked
+      - name: Fetch Tor Expert Bundle (embedded into the package)
+        run: |
+          mkdir -p sidecar
+          f="tor-expert-bundle-${{ matrix.tor }}-$TOR_BUNDLE.tar.gz"
+          curl -fL --retry 3 -o sidecar/tor-bundle.tar.gz "https://dist.torproject.org/torbrowser/$TOR_BUNDLE/$f" \
+            || curl -fL --retry 3 -o sidecar/tor-bundle.tar.gz "https://archive.torproject.org/tor-package-archive/torbrowser/$TOR_BUNDLE/$f"
+          # list into a file first: `tar | head` makes tar print "write error" (harmless, but looks like a failure)
+          tar -tzf sidecar/tor-bundle.tar.gz > /tmp/bundle.lst
+          head -20 /tmp/bundle.lst
+          grep -qx 'tor/tor' /tmp/bundle.lst || { echo "tor/tor missing: Expert Bundle layout changed"; exit 1; }
+      - name: Fetch Aether + Psiphon (embedded into the package)
+        run: |
+          mkdir -p sidecar ae
+          base="https://github.com/CluvexStudio/Aether/releases"
+          [ "$AETHER_VERSION" = latest ] && url="$base/latest/download" || url="$base/download/$AETHER_VERSION"
+          curl -fL -o ae.tar.gz "$url/aether-${{ matrix.aether }}.tar.gz"
+          tar -xzf ae.tar.gz -C ae
+          mkdir -p ae-out/pt
+          cp "$(find ae -type f -name aether | head -n1)" ae-out/aether
+          cp "$(find ae -type f -name psiphon-tunnel-core | head -n1)" ae-out/pt/psiphon-tunnel-core
+          chmod +x ae-out/aether ae-out/pt/psiphon-tunnel-core
+          tar -czf sidecar/aether-bundle.tar.gz -C ae-out .
+      - name: Fetch Xray (embedded into the package)
+        run: |
+          mkdir -p sidecar xr xr-out
+          base="https://github.com/XTLS/Xray-core/releases"
+          [ "$XRAY_VERSION" = latest ] && url="$base/latest/download" || url="$base/download/$XRAY_VERSION"
+          curl -fL -o xr.zip "$url/${{ matrix.xray }}"
+          unzip -o xr.zip -d xr > /dev/null
+          cp xr/xray xr-out/xray
+          chmod +x xr-out/xray
+          tar -czf sidecar/xray-bundle.tar.gz -C xr-out .
+      - name: Fetch OpenVPN (embedded into the package)
+        run: |
+          sudo apt-get install -y openvpn
+          mkdir -p sidecar ov-out
+          OV="$(command -v openvpn || echo /usr/sbin/openvpn)"
+          cp "$OV" ov-out/openvpn
+          # ship its own libraries (not glibc), and make it load them from its own folder
+          ldd "$OV" | awk '/=> \//{print $3}' \
+            | grep -vE '/(libc|libm|libdl|libpthread|librt|libresolv|ld-linux[^/]*)\.so' \
+            | xargs -r -I{} cp -L {} ov-out/
+          chmod +x ov-out/openvpn
+          # OpenSSL 3 providers (legacy.so ...) that match the libcrypto copied above; the app points
+          # OPENSSL_MODULES at this folder, otherwise openvpn aborts with "Assertion failed ... (legacy_provider)"
+          CR="$(ldd "$OV" | awk '/libcrypto/{print $3}')"
+          if [ -n "$CR" ] && [ -d "$(dirname "$CR")/ossl-modules" ]; then cp -r "$(dirname "$CR")/ossl-modules" ov-out/ossl-modules; fi
+          for f in ov-out/*; do [ -f "$f" ] && patchelf --set-rpath '$ORIGIN' "$f"; done
+          ls -la ov-out && ldd ov-out/openvpn
+          tar -czf sidecar/openvpn-bundle.tar.gz -C ov-out .
+      # MHR + Proton helpers INSIDE the app: proton-bridge is built from core-go/proton-bridge (taken from the pnifox
+      # project), sing-box and mhrv-rs are downloaded. All three go into sidecar/extra-bundle.tar.gz (feature embed-extra).
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core-go/proton-bridge/go.mod
+          cache-dependency-path: core-go/proton-bridge/go.sum
+      - name: Build proton-bridge, fetch sing-box + mhrv-rs (embedded into the package)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p sidecar ex-out ex-tmp
+          (cd core-go/proton-bridge && go test ./... && CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.goarch }} go build -trimpath -buildvcs=false -ldflags "-s -w -buildid=" -o "$GITHUB_WORKSPACE/ex-out/proton-bridge" ./cmd/proton-bridge)
+          api() { curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$1"; }
+          # sing-box
+          SB="$(api https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r '.assets[].browser_download_url' | grep -E "linux-${{ matrix.goarch }}\.tar\.gz$" | head -n1)"
+          test -n "$SB" || { echo "no sing-box asset for linux-${{ matrix.goarch }}"; exit 1; }
+          curl -fL --retry 3 -o ex-tmp/sb.tar.gz "$SB"
+          mkdir -p ex-tmp/sb && tar -xzf ex-tmp/sb.tar.gz -C ex-tmp/sb
+          cp "$(find ex-tmp/sb -type f -name sing-box | head -n1)" ex-out/sing-box
+          # mhrv-rs
+          MH="$(api https://api.github.com/repos/therealaleph/MasterHttpRelayVPN-RUST/releases/latest | jq -r '.assets[].browser_download_url' | grep -iE '${{ matrix.mhr_re }}.*\.(tar\.gz|tgz|zip)$' | head -n1 || true)"
+          if [ -n "$MH" ]; then
+            curl -fL --retry 3 -o "ex-tmp/mhr.${MH##*.}" "$MH"
+            mkdir -p ex-tmp/mhr
+            case "$MH" in *.zip) unzip -qo ex-tmp/mhr.zip -d ex-tmp/mhr ;; *) tar -xzf ex-tmp/mhr.* -C ex-tmp/mhr ;; esac
+            cp "$(find ex-tmp/mhr -type f -name 'mhrv-rs*' ! -name '*.so' | head -n1)" ex-out/mhrv-rs
+          else
+            echo "::warning::no mhrv-rs release for linux-${{ matrix.goarch }}: the MHR type needs it installed by hand on this build"
+          fi
+          chmod +x ex-out/*
+          ls -la ex-out
+          tar -czf sidecar/extra-bundle.tar.gz -C ex-out .
+      - name: Build the TUN helper (embedded into the package)
+        run: |
+          cargo build --release --manifest-path helper/Cargo.toml
+          cp helper/target/release/x-vpn-helper sidecar/x-vpn-helper.bin
+      - name: Bundle .deb
+        env:
+          NO_STRIP: "true"
+        run: dx bundle --platform linux --release --package-types deb --features embed-tor,embed-helper,embed-aether,embed-xray,embed-openvpn,embed-extra
+      - name: Collect .deb
+        run: |
+          mkdir -p dist
+          DEB="$(find target/dx -name '*.deb' | head -n1)"
+          test -n "$DEB" || { echo "dx left no .deb"; exit 1; }
+          cp "$DEB" "dist/XVPN-${{ matrix.deb_arch }}.deb"
+      - name: Bundle AppImage
+        env:
+          NO_STRIP: "true"
+        run: dx bundle --platform linux --release --package-types appimage --features embed-tor,embed-helper,embed-aether,embed-xray,embed-openvpn,embed-extra
+      # dx's AppImage keeps WebKitGTK's absolute Debian path (/usr/lib/<multiarch>/webkit2gtk-4.1/...),
+      # so it crashes on Arch/Fedora/openSUSE/NixOS... ("Unable to spawn WebKitNetworkProcess").
+      # Same trick as Tauri: ship the helper processes, patch "/usr" -> "././" in libwebkit2gtk (same length),
+      # and let the app start with cwd = <AppDir>/usr (see enter_appdir() in src/main.rs).
+      - name: Make the AppImage distro-independent
+        env:
+          ARCH_DIR: ${{ matrix.multiarch }}
+          APP_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euxo pipefail
+          # appimagetool validates the .desktop file with desktop-file-validate
+          sudo apt-get install -y desktop-file-utils
+          SRC="$(find target/dx -name '*.AppImage' | head -n1)"
+          chmod +x "$SRC"
+          rm -rf squashfs-root
+          "$SRC" --appimage-extract > /dev/null
+          APPDIR="$PWD/squashfs-root"
+
+          WK_SYS=/usr/lib/$ARCH_DIR/webkit2gtk-4.1
+          WK_DST="$APPDIR/usr/lib/$ARCH_DIR/webkit2gtk-4.1"
+          test -f "$WK_SYS/WebKitNetworkProcess"
+          mkdir -p "$WK_DST"
+          cp -a "$WK_SYS/." "$WK_DST/"
+          # the helpers find the bundled libwebkit2gtk & co. through their rpath
+          for f in "$WK_DST"/WebKit*Process; do
+            patchelf --set-rpath '$ORIGIN/../..:$ORIGIN/..:$ORIGIN/../../..' "$f"
+          done
+
+          # patch every bundled libwebkit2gtk (real files only, not symlinks)
+          mapfile -t LIBS < <(find "$APPDIR" -type f -name 'libwebkit2gtk-4.1.so*')
+          [ "${#LIBS[@]}" -gt 0 ] || { echo "libwebkit2gtk-4.1 is not bundled in the AppImage"; find "$APPDIR" -name '*webkit*' | head -50; exit 1; }
+          for l in "${LIBS[@]}"; do
+            echo "patching $l"
+            LC_ALL=C sed -i 's|/usr|././|g' "$l"
+          done
+
+          # Graphics/Wayland stack must come from the host: the Ubuntu 22.04 copies clash with newer
+          # Mesa/Wayland ("Could not create default EGL display: EGL_BAD_PARAMETER").
+          find "$APPDIR" \( -type f -o -type l \) \( -name 'libwayland-*' -o -name 'libEGL*' -o -name 'libGLESv2*' -o -name 'libGLX*' \
+            -o -name 'libGLdispatch*' -o -name 'libgbm*' -o -name 'libdrm*' -o -name 'libGL.so*' \) -print -delete
+
+          # Tray: libayatana-appindicator is dlopen()ed at run time, so nothing bundles it, and hosts without it
+          # (Arch / Hyprland setups often) silently get no tray icon. Ship it and let the executable find it.
+          LIBDIR="$APPDIR/usr/lib/$ARCH_DIR"
+          mkdir -p "$LIBDIR"
+          # The whole chain: appindicator -> ayatana-indicator -> ayatana-ido -> dbusmenu-gtk3 -> dbusmenu-glib.
+          # Resolved with ldd so a new dependency can't be forgotten again.
+          ROOT=/usr/lib/$ARCH_DIR/libayatana-appindicator3.so.1
+          test -e "$ROOT" || { echo "missing $ROOT on the runner"; exit 1; }
+          TRAYLIBS="$( { echo "$ROOT"; ldd "$ROOT" | awk '/=> \//{print $3}'; } | grep -E 'ayatana|dbusmenu|ido3' | sort -u)"
+          echo "$TRAYLIBS"
+          for f in $TRAYLIBS; do
+            so="$(basename "$f")"
+            cp -L "$f" "$LIBDIR/$so"
+            patchelf --set-rpath '$ORIGIN' "$LIBDIR/$so"
+          done
+          for so in libayatana-appindicator3.so.1 libayatana-indicator3.so.7 libdbusmenu-gtk3.so.4 libdbusmenu-glib.so.4; do
+            test -e "$LIBDIR/$so" || { echo "tray library $so was not bundled"; exit 1; }
+          done
+          ls "$LIBDIR"/libayatana-ido3* >/dev/null 2>&1 || echo "::warning::libayatana-ido3 was not bundled; the tray may be missing on hosts without it"
+          EXE="$(find "$APPDIR/usr/bin" -maxdepth 1 -type f -perm -u+x | head -n1)"
+          patchelf --add-rpath "\$ORIGIN/../lib/$ARCH_DIR" "$EXE"
+
+          curl -fL -o appimagetool "https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-$APP_ARCH.AppImage"
+          chmod +x appimagetool
+          mkdir -p dist
+          ARCH=$APP_ARCH APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool --no-appstream "$APPDIR" "dist/XVPN-$APP_ARCH.AppImage"
+          ls -la dist
+      - uses: actions/upload-artifact@v5
+        with: { name: "linux-${{ matrix.arch }}", path: dist/* }
+
+  # ---------------------------------------------------------------- Windows: x64 and 32-bit (x86)
+  windows:
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            triple: x86_64-pc-windows-msvc
+            tor: windows-x86_64
+            msi: amd64
+            wintun: amd64
+            xray: Xray-windows-64.zip
+            features: embed-tor,embed-helper,embed-aether,embed-xray,embed-openvpn,embed-extra
+            out: XVPN
+          - arch: i686
+            triple: i686-pc-windows-msvc
+            tor: windows-i686
+            msi: x86
+            wintun: x86
+            xray: Xray-windows-32.zip
+            # Aether has no 32-bit Windows build: this one runs without the embedded Aether.
+            # The MHR / Proton helpers are 64-bit only too, so no embed-extra here.
+            features: embed-tor,embed-helper,embed-xray,embed-openvpn
+            out: XVPN-win32
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set version
+        shell: bash
+        run: sed -i -E '0,/^version = ".*"/s//version = "${{ needs.meta.outputs.version }}"/' Cargo.toml
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+      - uses: Swatinem/rust-cache@v2
+        with: { key: "${{ matrix.arch }}" }
+      - uses: taiki-e/install-action@cargo-binstall
+      - run: cargo binstall dioxus-cli --version $env:DX_VERSION --no-confirm
+      - name: Fetch Tor Expert Bundle (embedded into the exe)
+        run: |
+          New-Item -ItemType Directory -Force -Path sidecar | Out-Null
+          $f = "tor-expert-bundle-${{ matrix.tor }}-$env:TOR_BUNDLE.tar.gz"
+          curl.exe -fL --retry 3 -o sidecar/tor-bundle.tar.gz "https://dist.torproject.org/torbrowser/$env:TOR_BUNDLE/$f"
+          if ($LASTEXITCODE -ne 0) {
+            curl.exe -fL --retry 3 -o sidecar/tor-bundle.tar.gz "https://archive.torproject.org/tor-package-archive/torbrowser/$env:TOR_BUNDLE/$f"
+            if ($LASTEXITCODE -ne 0) { throw "Tor Expert Bundle $env:TOR_BUNDLE not found on dist or archive" }
+          }
+      - name: Fetch Aether + Psiphon (embedded into the exe)
+        if: matrix.arch == 'x86_64'
+        shell: bash
+        run: |
+          mkdir -p sidecar ae ae-out/pt
+          base="https://github.com/CluvexStudio/Aether/releases"
+          if [ "$AETHER_VERSION" = latest ]; then url="$base/latest/download"; else url="$base/download/$AETHER_VERSION"; fi
+          curl -fL -o ae.zip "$url/aether-windows-x86_64.zip"
+          7z x -y ae.zip -oae > /dev/null
+          cp "$(find ae -type f -name aether.exe | head -n1)" ae-out/aether.exe
+          cp "$(find ae -type f -name psiphon-tunnel-core.exe | head -n1)" ae-out/pt/psiphon-tunnel-core.exe
+          tar -czf sidecar/aether-bundle.tar.gz -C ae-out .
+      - name: Fetch Xray (embedded into the exe)
+        shell: bash
+        run: |
+          mkdir -p sidecar xr xr-out
+          base="https://github.com/XTLS/Xray-core/releases"
+          if [ "$XRAY_VERSION" = latest ]; then url="$base/latest/download"; else url="$base/download/$XRAY_VERSION"; fi
+          curl -fL -o xr.zip "$url/${{ matrix.xray }}"
+          7z x -y xr.zip -oxr > /dev/null
+          cp xr/xray.exe xr-out/xray.exe
+          tar -czf sidecar/xray-bundle.tar.gz -C xr-out .
+      - name: Fetch OpenVPN + its drivers (embedded into the exe)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path sidecar, ov-out/drivers | Out-Null
+          curl.exe -fL -o ovpn.msi "https://swupdate.openvpn.org/community/releases/OpenVPN-$env:OPENVPN_VERSION-$env:OPENVPN_BUILD-${{ matrix.msi }}.msi"
+          $t = Join-Path $pwd 'ovpn-x'
+          # administrative install = unpack the MSI's files without installing anything
+          Start-Process msiexec -Wait -ArgumentList "/a `"$((Resolve-Path ovpn.msi).Path)`" /qn TARGETDIR=`"$t`""
+          $exe = Get-ChildItem $t -Recurse -Filter openvpn.exe | Select-Object -First 1
+          if (-not $exe) { Get-ChildItem $t -Recurse | ForEach-Object FullName; throw 'openvpn.exe not found in the MSI' }
+          Get-ChildItem $exe.DirectoryName -File | Where-Object { $_.Extension -in '.exe', '.dll' } | Copy-Item -Destination ov-out
+          # driver packages (ovpn-dco / tap-windows6): installed on first connect if no adapter exists
+          Get-ChildItem $t -Recurse -Filter *.inf | ForEach-Object {
+            $d = Join-Path ov-out/drivers $_.Directory.Name
+            New-Item -ItemType Directory -Force -Path $d | Out-Null
+            Copy-Item "$($_.DirectoryName)\*" $d -Recurse -Force
+          }
+          Get-ChildItem ov-out -Recurse | ForEach-Object FullName
+          if (-not (Get-ChildItem ov-out/drivers -Recurse -Filter *.inf)) { Write-Warning 'No driver packages found in the MSI: OpenVPN will need a TAP/DCO adapter installed on the PC' }
+          tar -czf sidecar/openvpn-bundle.tar.gz -C ov-out .
+      # MHR + Proton helpers INSIDE the exe (64-bit only): proton-bridge from core-go/proton-bridge (taken from pnifox),
+      # sing-box and mhrv-rs downloaded; packed as sidecar/extra-bundle.tar.gz (feature embed-extra).
+      - uses: actions/setup-go@v5
+        if: matrix.arch == 'x86_64'
+        with:
+          go-version-file: core-go/proton-bridge/go.mod
+          cache-dependency-path: core-go/proton-bridge/go.sum
+      - name: Build proton-bridge, fetch sing-box + mhrv-rs (embedded into the exe)
+        if: matrix.arch == 'x86_64'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path sidecar, ex-out, ex-tmp | Out-Null
+          $out = (Resolve-Path ex-out).Path
+          Push-Location core-go/proton-bridge
+          go test ./...
+          if ($LASTEXITCODE -ne 0) { throw 'proton-bridge tests failed' }
+          $env:CGO_ENABLED = '0'; $env:GOOS = 'windows'; $env:GOARCH = 'amd64'
+          go build -trimpath -buildvcs=false -ldflags '-s -w -buildid=' -o (Join-Path $out 'proton-bridge.exe') ./cmd/proton-bridge
+          if ($LASTEXITCODE -ne 0) { throw 'proton-bridge build failed' }
+          Pop-Location
+          $h = @{ 'User-Agent' = 'x-vpn-build'; 'Accept' = 'application/vnd.github+json'; 'Authorization' = "Bearer $env:GH_TOKEN" }
+          # sing-box
+          $sb = (Invoke-RestMethod -Uri 'https://api.github.com/repos/SagerNet/sing-box/releases/latest' -Headers $h).assets | Where-Object { $_.name -match 'windows-amd64\.zip$' } | Select-Object -First 1
+          if (-not $sb) { throw 'no sing-box windows-amd64 asset' }
+          curl.exe -fL --retry 3 -o ex-tmp/sb.zip $sb.browser_download_url
+          Expand-Archive ex-tmp/sb.zip -DestinationPath ex-tmp/sb -Force
+          Copy-Item (Get-ChildItem ex-tmp/sb -Recurse -Filter sing-box.exe | Select-Object -First 1).FullName (Join-Path $out 'sing-box.exe')
+          # mhrv-rs
+          $mh = (Invoke-RestMethod -Uri 'https://api.github.com/repos/therealaleph/MasterHttpRelayVPN-RUST/releases/latest' -Headers $h).assets | Where-Object { $_.name -match 'windows.*(amd64|x86_64).*\.zip$' } | Select-Object -First 1
+          if ($mh) {
+            curl.exe -fL --retry 3 -o ex-tmp/mhr.zip $mh.browser_download_url
+            Expand-Archive ex-tmp/mhr.zip -DestinationPath ex-tmp/mhr -Force
+            Copy-Item (Get-ChildItem ex-tmp/mhr -Recurse -Filter mhrv-rs.exe | Select-Object -First 1).FullName (Join-Path $out 'mhrv-rs.exe')
+          } else { Write-Warning 'no mhrv-rs windows release: the MHR type needs it installed by hand on this build' }
+          Get-ChildItem $out | Select-Object Name, Length
+          tar -czf sidecar/extra-bundle.tar.gz -C $out .
+      - name: Build the TUN helper and fetch Wintun (both embedded into the exe)
+        run: |
+          cargo build --release --target ${{ matrix.triple }} --manifest-path helper/Cargo.toml
+          Copy-Item helper/target/${{ matrix.triple }}/release/x-vpn-helper.exe sidecar/x-vpn-helper.bin
+          curl.exe -fL -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
+          $h = (Get-FileHash wintun.zip -Algorithm SHA256).Hash.ToLower()
+          if ($h -ne "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51") { throw "wintun.zip hash mismatch: $h" }
+          Expand-Archive wintun.zip -DestinationPath wintun-x
+          Copy-Item wintun-x/wintun/bin/${{ matrix.wintun }}/wintun.dll sidecar/wintun.dll
+      - name: Bundle
+        run: dx bundle --platform windows --release --target ${{ matrix.triple }} --package-types nsis --features ${{ matrix.features }}
+      - name: Collect
+        shell: bash
+        run: |
+          mkdir -p dist
+          PORTABLE="$(find target -path '*/dx/*' -name 'x-vpn.exe' | head -n1)"
+          SETUP="$(find target -path '*/dx/*' -name '*setup*.exe' | head -n1)"
+          test -n "$PORTABLE" && test -n "$SETUP" || { echo "dx left no exe/installer under target/"; exit 1; }
+          cp "$PORTABLE" "dist/${{ matrix.out }}-portable.exe"
+          cp "$SETUP" "dist/${{ matrix.out }}-setup.exe"
+      - uses: actions/upload-artifact@v5
+        with: { name: "windows-${{ matrix.arch }}", path: dist/* }
+
+  # ---------------------------------------------------------------- Android: one APK per ABI + a universal APK
+  android:
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set version
+        shell: bash
+        run: sed -i -E '0,/^version = ".*"/s//version = "${{ needs.meta.outputs.version }}"/' Cargo.toml
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: "17" }
+      # dx generates its own Gradle project (google() + mavenCentral()), so every run pulls the whole Android Gradle
+      # Plugin dependency tree from repo.maven.apache.org - which answers GitHub runner IPs with 429 Too Many Requests.
+      # 1) cache ~/.gradle so most runs download nothing, 2) a global init script points Maven Central at Google's
+      # mirror (a full copy of Maven Central), 3) Gradle retries transient HTTP errors with backoff.
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-dx${{ env.DX_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-dx${{ env.DX_VERSION }}-
+            gradle-${{ runner.os }}-
+      - name: Gradle - Maven Central mirror + retries
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/maven-mirror.gradle <<'EOF'
+          def MIRROR = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def fix = { RepositoryHandler repos ->
+              repos.configureEach { r ->
+                  if (r instanceof MavenArtifactRepository && r.url.toString().contains('repo.maven.apache.org')) {
+                      r.url = MIRROR
+                  }
+              }
+          }
+          beforeSettings { s ->
+              fix(s.pluginManagement.repositories)
+              fix(s.dependencyResolutionManagement.repositories)
+          }
+          allprojects {
+              fix(buildscript.repositories)
+              fix(repositories)
+          }
+          EOF
+          cat >> ~/.gradle/gradle.properties <<'EOF'
+          org.gradle.internal.repository.max.retries=8
+          org.gradle.internal.repository.initial.backoff=2000
+          org.gradle.internal.http.connectionTimeout=60000
+          org.gradle.internal.http.socketTimeout=60000
+          EOF
+      - name: NDK (the runner image already ships the Android SDK + sdkmanager)
+        run: |
+          # sdkmanager is not on PATH on the runner image; call it by full path
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM="$(command -v sdkmanager || find "$ANDROID_HOME" -name sdkmanager -type f | head -n1)"
+          echo "using $SDKM"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "ndk;27.2.12479018" "build-tools;34.0.0" "platforms;android-34"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-binstall
+      - run: cargo binstall dioxus-cli --version $DX_VERSION --no-confirm
+      - name: One APK per ABI (64-bit)
+        run: |
+          mkdir -p abi
+          for t in aarch64-linux-android x86_64-linux-android; do
+            dx bundle --platform android --release --package-types apk --target $t \
+              --no-default-features --features mobile
+            cp "$(find target/dx -name '*.apk' -newer Cargo.toml | head -n1)" "abi/$t.apk"
+            rm -rf target/dx
+          done
+      # 32-bit ARM (armeabi-v7a): old phones and most Android Go devices run a 32-bit system even on a 64-bit CPU,
+      # and refuse an APK without lib/armeabi-v7a ("app not installed" / INSTALL_FAILED_NO_MATCHING_ABIS).
+      # manganis (dioxus 0.7.x) stops 32-bit Android with a compile_error!; this app uses no asset!() (the CSS is
+      # compiled in), so a CI-only patched copy that drops that guard is used for this one build.
+      - name: APK for 32-bit ARM (armeabi-v7a)
+        id: arm32
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cargo fetch --target armv7-linux-androideabi
+          mapfile -t HITS < <(grep -rl --include='*.rs' 'Only 64-bit Android' "$HOME/.cargo/registry/src" || true)
+          echo "guard found in: ${HITS[*]:-nothing}"
+          mkdir -p patches
+          PATCH=""
+          for f in "${HITS[@]}"; do
+            # <registry>/<crate>-<version>/... -> crate dir
+            rel="${f#$HOME/.cargo/registry/src/*/}"
+            dir="${rel%%/*}"
+            src="${f%%/$dir/*}/$dir"
+            name="$(grep -m1 -E '^name *= *"' "$src/Cargo.toml" | sed -E 's/.*"(.*)".*/\1/')"
+            if [ ! -d "patches/$dir" ]; then
+              cp -r "$src" "patches/$dir"
+              PATCH="$PATCH$name = { path = \"patches/$dir\" }\n"
+            fi
+            pf="patches/$dir/${rel#*/}"
+            # keep any #[cfg] above it attached to a harmless item
+            perl -0pi -e 's/compile_error!\s*\(\s*"Only 64-bit Android[^"]*"\s*\)\s*;?/const _: () = ();/g' "$pf"
+            grep -n 'Only 64-bit Android' "$pf" && { echo "could not patch $pf"; exit 1; } || true
+          done
+          cp Cargo.toml Cargo.toml.orig
+          if [ -n "$PATCH" ]; then printf '\n[patch.crates-io]\n%b' "$PATCH" >> Cargo.toml; fi
+          tail -5 Cargo.toml
+          # Keep dx's output in a file: a failure here has to say WHY in the annotation, not just
+          # "see the step log", otherwise this step only ever reports that something went wrong.
+          if ! dx bundle --platform android --release --package-types apk --target armv7-linux-androideabi \
+               --no-default-features --features mobile > arm32-build.log 2>&1; then
+            tail -n 60 arm32-build.log
+            echo "::error::armv7 build failed: $(grep -m1 -E '^error(\[|:)|^ *error\[' arm32-build.log || echo 'no error line, see the step log')"
+            exit 1
+          fi
+          tail -n 5 arm32-build.log
+          APK="$(find target/dx -name '*.apk' -newer Cargo.toml.orig | head -n1)"
+          if [ -z "$APK" ]; then
+            echo "dx finished but left no apk under target/dx:"; find target/dx -name '*.apk' | head
+            exit 1
+          fi
+          cp "$APK" abi/armv7-linux-androideabi.apk
+          if ! unzip -l abi/armv7-linux-androideabi.apk | grep -q 'lib/armeabi-v7a/'; then
+            echo "no armeabi-v7a libs in the APK; ABIs it does carry:"
+            unzip -l abi/armv7-linux-androideabi.apk | grep -oE 'lib/[^/]+/' | sort -u
+            exit 1
+          fi
+      - name: Restore Cargo.toml
+        if: always()
+        run: |
+          [ -f Cargo.toml.orig ] && mv Cargo.toml.orig Cargo.toml || true
+          rm -rf target/dx patches
+          # Only blame the 32-bit step when that step is the one that failed. If an earlier step failed
+          # (the 64-bit APK, for example), no armeabi-v7a APK exists either and the warning would name
+          # the wrong step.
+          if [ "${{ steps.arm32.outcome }}" = "failure" ] && [ ! -f abi/armv7-linux-androideabi.apk ]; then
+            echo "::warning::32-bit ARM build failed: this APK will not install on 32-bit / most Android Go phones. See the 'APK for 32-bit ARM' step log."
+          fi
+      - name: Fetch Tor Expert Bundles for Android (tor + transports run from nativeLibraryDir)
+        run: |
+          for a in aarch64 x86_64 armv7; do
+            mkdir -p tor-android/$a
+            f="tor-expert-bundle-android-$a-$TOR_BUNDLE.tar.gz"
+            if ! curl -fL --retry 3 -o tor-android/$a.tar.gz "https://dist.torproject.org/torbrowser/$TOR_BUNDLE/$f" \
+              && ! curl -fL --retry 3 -o tor-android/$a.tar.gz "https://archive.torproject.org/tor-package-archive/torbrowser/$TOR_BUNDLE/$f"; then
+              [ "$a" = armv7 ] && { echo "::warning::no 32-bit ARM Tor bundle"; continue; }
+              exit 1
+            fi
+            tar -xzf tor-android/$a.tar.gz -C tor-android/$a
+            find tor-android/$a -type f | head -20
+          done
+      - name: Fetch Aether + Psiphon for Android (static musl builds, run from nativeLibraryDir)
+        run: |
+          base="https://github.com/CluvexStudio/Aether/releases"
+          [ "$AETHER_VERSION" = latest ] && url="$base/latest/download" || url="$base/download/$AETHER_VERSION"
+          for a in aarch64 x86_64 armv7; do
+            mkdir -p ae-android/$a
+            if ! curl -fL -o ae-android/$a.tar.gz "$url/aether-linux-$a-musl.tar.gz"; then
+              [ "$a" = armv7 ] && { echo "::warning::No 32-bit ARM Aether build: Aether/Psiphon off on 32-bit phones"; rm -rf ae-android/$a; continue; }
+              exit 1
+            fi
+            tar -xzf ae-android/$a.tar.gz -C ae-android/$a
+            cp "$(find ae-android/$a -type f -name aether | head -n1)" ae-android/$a/aether.bin
+            cp "$(find ae-android/$a -type f -name psiphon-tunnel-core | head -n1)" ae-android/$a/psiphon.bin
+          done
+      # Xray for the Custom type (VLESS / VMess / Trojan / SS / WireGuard / Hysteria2 / SOCKS / HTTP). Without
+      # lib/<abi>/libXray.so none of those can connect on Android.
+      - name: Fetch Xray for Android
+        run: |
+          base="https://github.com/XTLS/Xray-core/releases"
+          [ "$XRAY_VERSION" = latest ] && url="$base/latest/download" || url="$base/download/$XRAY_VERSION"
+          get() { # <dir> <asset names...>: first one that exists wins
+            d=$1; shift
+            for n in "$@"; do
+              if curl -fL -o "xr-android/$d.zip" "$url/$n"; then
+                mkdir -p "xr-android/$d"; unzip -o "xr-android/$d.zip" -d "xr-android/$d" > /dev/null
+                test -f "xr-android/$d/xray" && { echo "$d <- $n"; return 0; }
+              fi
+            done
+            return 1
+          }
+          mkdir -p xr-android
+          get aarch64 Xray-android-arm64-v8a.zip Xray-linux-arm64-v8a.zip
+          get x86_64 Xray-android-amd64.zip Xray-linux-64.zip
+          get armv7 Xray-android-arm32-v7a.zip Xray-linux-arm32-v7a.zip || echo "::warning::no 32-bit ARM Xray"
+      - name: Merge into APKs (universal + per ABI) and sign
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import zipfile, os, json
+          # (rust target, Android ABI folder, Tor/Aether/Xray folder)
+          ABIS = [("aarch64-linux-android", "arm64-v8a", "aarch64"),
+                  ("x86_64-linux-android", "x86_64", "x86_64"),
+                  ("armv7-linux-androideabi", "armeabi-v7a", "armv7")]
+          ABIS = [a for a in ABIS if os.path.isfile(f"abi/{a[0]}.apk")]
+          EXTRA = {"tor/libTor.so": "libTor.so", "tor/pluggable_transports/lyrebird": "libLyrebird.so",
+                   "tor/pluggable_transports/snowflake-client": "libSnowflake.so",
+                   "tor/pluggable_transports/webtunnel-client": "libWebtunnel.so",
+                   "tor/pluggable_transports/pt_config.json": "libptconfig.so"}
+
+          def make(out_path, picks):
+              out = zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED)
+              seen = set()
+              for n, (t, abi, arch) in enumerate(picks):
+                  z = zipfile.ZipFile(f"abi/{t}.apk")
+                  for i in z.infolist():
+                      if i.filename.startswith("META-INF/") or i.filename in seen: continue
+                      if n > 0 and not i.filename.startswith("lib/"): continue
+                      seen.add(i.filename); out.writestr(i, z.read(i))
+              # Tor + pluggable transports as lib/<abi>/lib*.so: the only place Android 10+ lets an app exec from.
+              # pt_config.json rides along as libptconfig.so (read as plain JSON for the built-in bridges).
+              for t, abi, arch in picks:
+                  for src, dst in EXTRA.items():
+                      p = f"tor-android/{arch}/{src}"
+                      if os.path.isfile(p):
+                          out.writestr(f"lib/{abi}/{dst}", open(p, "rb").read())
+                      elif dst in ("libTor.so", "libLyrebird.so") and arch != "armv7":
+                          raise SystemExit(f"missing {p} - check the Expert Bundle layout")
+                  # Aether + Psiphon (lib/<abi>/lib*.so is the only place Android lets an app exec from)
+                  for src, dst in {"aether.bin": "libAether.so", "psiphon.bin": "libPsiphon.so"}.items():
+                      p = f"ae-android/{arch}/{src}"
+                      if not os.path.isfile(p):
+                          if arch == "armv7": continue
+                          raise SystemExit(f"missing {p} - check the Aether release layout")
+                      out.writestr(f"lib/{abi}/{dst}", open(p, "rb").read())
+                  p = f"xr-android/{arch}/xray"
+                  if os.path.isfile(p):
+                      out.writestr(f"lib/{abi}/libXray.so", open(p, "rb").read())
+                  elif arch != "armv7":
+                      raise SystemExit(f"missing {p} - check the Xray release asset names")
+              out.close()
+              print(out_path, "ABIs:", sorted({i.filename.split("/")[1] for i in zipfile.ZipFile(out_path).infolist() if i.filename.startswith("lib/")}))
+
+          # the APK that goes in the release files: one per ABI (what a phone with that CPU should install) ...
+          outs = {}
+          for pick in ABIS:
+              if pick[1] == "x86_64": continue  # x86_64 is only in the universal APK, like before
+              path = f"abi/{pick[1]}.apk"
+              make(path, [pick])
+              outs[path] = {"arm64-v8a": "XVPN-arm64-v8a.apk", "armeabi-v7a": "XVPN-armeabi-v7a.apk"}[pick[1]]
+          # ... and one universal APK with every ABI
+          make("abi/universal-unsigned.apk", ABIS)
+          outs["abi/universal-unsigned.apk"] = "XVPN-universal.apk"
+          json.dump(outs, open("abi/outputs.json", "w"))
+          PY
+          BT=$(ls -d $ANDROID_HOME/build-tools/34.0.0)
+          # In-app updates only install over an older build that was signed with the SAME key. Put your keystore
+          # in the repo secrets (ANDROID_KEYSTORE_B64 = base64 of the .jks, ANDROID_KEYSTORE_PASSWORD,
+          # optional ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD); without it a throw-away key is made every run.
+          if [ -n "${ANDROID_KEYSTORE_B64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > ci.jks
+            KS_PASS="$ANDROID_KEYSTORE_PASSWORD"; KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"; KEY_ALIAS="${ANDROID_KEY_ALIAS:-key}"
+          else
+            echo "::warning::No ANDROID_KEYSTORE_B64 secret - signing with a throw-away key, so these APKs can NOT be installed over an older build (in-app update will fail)"
+            KS_PASS=android; KEY_PASS=android; KEY_ALIAS=key
+            keytool -genkeypair -keystore ci.jks -storepass android -keypass android -alias key \
+              -dname "CN=XVPN" -keyalg RSA -keysize 2048 -validity 10000
+          fi
+          mkdir -p dist
+          python3 - "$BT" "$KS_PASS" "$KEY_PASS" "$KEY_ALIAS" <<'PY'
+          import json, subprocess, sys, os
+          bt, ks, key, alias = sys.argv[1:5]
+          for src, name in json.load(open("abi/outputs.json")).items():
+              aligned = src.replace(".apk", "-aligned.apk")
+              subprocess.run([f"{bt}/zipalign", "-f", "-p", "4", src, aligned], check=True)
+              subprocess.run([f"{bt}/apksigner", "sign", "--ks", "ci.jks", "--ks-pass", f"pass:{ks}",
+                              "--key-pass", f"pass:{key}", "--ks-key-alias", alias,
+                              "--out", f"dist/{name}", aligned], check=True)
+              print("signed", name)
+          PY
+      - uses: actions/upload-artifact@v5
+        with: { name: android, path: dist/* }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.release
+    needs: [meta, linux, windows, android]
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@v5
+        with: { path: dist, merge-multiple: true }
+      - uses: softprops/action-gh-release@v2
+        with: { files: "dist/*", generate_release_notes: true, tag_name: "v${{ needs.meta.outputs.version }}", name: "X VPN ${{ needs.meta.outputs.version }}" }
