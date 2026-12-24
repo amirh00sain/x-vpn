@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>X VPN — دانلود نسخه ۲.۱.۳</title>
+<meta name="claude:search" content="صفحه دانلود X VPN نسخه ۲.۱.۳، کلاینت رایگان و متن‌باز دور زدن فیلتر برای ویندوز، لینوکس و اندروید. تشخیص خودکار سیستم و دانلود مستقیم مناسب دستگاه. Free open-source anti-censorship VPN client download page.">
+<link rel="icon" href="logo.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;600;800&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet">
+<style>
+:root {
+  --bg: #f6f4ea;
+  --surface: #fffdf6;
+  --ink: #0e1a14;
+  --muted: #5d6b63;
+  --line: #e3e0d0;
+  --dark: #0d2a1f;
+  --dark-ink: #eef5f0;
+  --accent: #3f7d5c;
+  --btn: #0e1a14;
+  --btn-ink: #f6f4ea;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0c1511;
+    --surface: #121d18;
+    --ink: #eef5f0;
+    --muted: #97a79f;
+    --line: #22332b;
+    --dark: #06100c;
+    --dark-ink: #eef5f0;
+    --accent: #7fc7a1;
+    --btn: #eef5f0;
+    --btn-ink: #0c1511;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0c1511; --surface: #121d18; --ink: #eef5f0; --muted: #97a79f;
+  --line: #22332b; --dark: #06100c; --dark-ink: #eef5f0; --accent: #7fc7a1;
+  --btn: #eef5f0; --btn-ink: #0c1511; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+:root { padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
+html { scroll-padding-top: 80px; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font-family: "Vazirmatn", system-ui, -apple-system, "Segoe UI", sans-serif;
+  line-height: 1.8; min-height: 100vh;
+}
+a { color: inherit; }
+.wrap { max-width: 1040px; margin: 0 auto; padding: 0 22px; }
+
+/* nav */
+nav {
+  position: sticky; top: env(safe-area-inset-top, 0px); z-index: 10;
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--line);
+}
+nav .wrap { display: flex; align-items: center; justify-content: space-between; height: 64px; }
+.brand { display: flex; align-items: center; gap: 10px; text-decoration: none; font-weight: 800; font-size: 18px; }
+.brand img { width: 30px; height: 30px; border-radius: 8px; }
+.nav-links { display: flex; gap: 18px; font-size: 14px; color: var(--muted); }
+.nav-links a { text-decoration: none; }
+.nav-links a:hover { color: var(--ink); }
+
+/* hero */
+.hero { padding: 72px 0 56px; text-align: center; }
+.eyebrow {
+  display: inline-block; font-size: 13px; letter-spacing: .02em; color: var(--accent);
+  border: 1px solid var(--line); border-radius: 999px; padding: 4px 14px; background: var(--surface);
+}
+h1 {
+  font-family: "Instrument Serif", "Vazirmatn", serif; font-weight: 400;
+  font-size: clamp(44px, 8vw, 84px); line-height: 1.05; margin: 22px 0 12px; letter-spacing: -.01em;
+}
+h1 em { font-style: italic; color: var(--accent); }
+.lead { color: var(--muted); font-size: 17px; max-width: 560px; margin: 0 auto; }
+
+.dl-box {
+  margin: 36px auto 0; max-width: 520px; background: var(--surface);
+  border: 1px solid var(--line); border-radius: 22px; padding: 26px 22px;
+  box-shadow: 0 20px 50px -30px rgba(14,26,20,.35);
+}
+.detected { font-size: 14px; color: var(--muted); margin: 0 0 14px; min-height: 22px; }
+.detected strong { color: var(--ink); }
+.btn-main {
+  display: flex; align-items: center; justify-content: center; gap: 10px;
+  width: 100%; padding: 16px 20px; border-radius: 999px; border: 0; cursor: pointer;
+  background: var(--btn); color: var(--btn-ink); font: inherit; font-weight: 800; font-size: 17px;
+  text-decoration: none; transition: transform .15s ease, opacity .15s ease;
+}
+.btn-main:hover { transform: translateY(-1px); opacity: .92; }
+.btn-main[disabled] { opacity: .5; pointer-events: none; }
+.file-name { display: block; margin-top: 12px; font-size: 13px; color: var(--muted); direction: ltr; font-family: ui-monospace, Menlo, monospace; word-break: break-all; }
+.alt-toggle {
+  margin-top: 14px; background: none; border: 0; color: var(--accent); font: inherit; font-size: 14px; cursor: pointer; text-decoration: underline; text-underline-offset: 4px;
+}
+.note { font-size: 13px; color: var(--muted); margin: 12px 0 0; }
+
+/* downloads grid */
+section { padding: 56px 0; }
+.sec-head { text-align: center; margin-bottom: 30px; }
+.sec-head h2 { font-size: 28px; margin: 0 0 6px; font-weight: 800; }
+.sec-head p { color: var(--muted); margin: 0; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+.card {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 18px; padding: 22px;
+}
+.card.is-recommended { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+.card h3 { margin: 0 0 4px; font-size: 18px; }
+.card .arch { font-size: 13px; color: var(--muted); margin: 0 0 14px; }
+.card ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+.card a.file {
+  display: flex; justify-content: space-between; align-items: center; gap: 10px;
+  text-decoration: none; padding: 10px 14px; border-radius: 12px; border: 1px solid var(--line);
+  font-size: 14px; font-family: ui-monospace, Menlo, monospace; direction: ltr; word-break: break-all;
+}
+.card a.file:hover { border-color: var(--accent); }
+.badge { font-family: "Vazirmatn", sans-serif; font-size: 12px; color: var(--accent); white-space: nowrap; direction: rtl; }
+.tag { display: inline-block; font-size: 12px; background: var(--line); border-radius: 999px; padding: 2px 10px; margin-inline-start: 6px; font-family: "Vazirmatn", sans-serif; }
+
+/* dark strip + features */
+.dark { background: var(--dark); color: var(--dark-ink); }
+.dark .muted { color: color-mix(in srgb, var(--dark-ink) 65%, transparent); }
+.features { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 28px; }
+.feature h3 { margin: 0 0 6px; font-size: 18px; }
+.feature p { margin: 0; font-size: 15px; color: color-mix(in srgb, var(--dark-ink) 72%, transparent); }
+.feature .n { font-family: "Instrument Serif", serif; font-style: italic; font-size: 34px; color: #7fc7a1; line-height: 1; margin-bottom: 8px; }
+
+.unsupported { text-align: center; color: var(--muted); font-size: 15px; }
+footer { border-top: 1px solid var(--line); padding: 30px 0 calc(30px + env(safe-area-inset-bottom, 0px)); color: var(--muted); font-size: 14px; }
+footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
+footer a { text-decoration: none; }
+footer a:hover { color: var(--ink); }
+
+@media (max-width: 560px) {
+  .nav-links a.hide-sm { display: none; }
+  .hero { padding: 48px 0 40px; }
+}
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="logo.png" alt="">X VPN</a>
+    <div class="nav-links">
+      <a class="hide-sm" href="#downloads">دانلود</a>
+      <a class="hide-sm" href="#features">امکانات</a>
+      <a href="https://github.com/amirh00sain/x-vpn" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </div>
+</nav>
+
+<header class="hero" id="top">
+  <div class="wrap">
+    <span class="eyebrow">نسخه ۲.۱.۳ · رایگان و متن‌باز</span>
+    <h1>یک دکمه.<br><em>همه مسیرها.</em></h1>
+    <p class="lead">
+      کلاینت دور زدن فیلتر برای ویندوز، لینوکس و اندروید. موتورها را همزمان تست می‌کند و سریع‌ترین مسیر را انتخاب می‌کند.
+    </p>
+
+    <div class="dl-box">
+      <p class="detected" id="detected">در حال تشخیص دستگاه…</p>
+      <a class="btn-main" id="mainBtn" href="#downloads" aria-disabled="true">
+        <span id="mainLabel">دانلود</span>
+      </a>
+      <span class="file-name" id="mainFile"></span>
+      <button class="alt-toggle" id="altToggle" type="button" aria-expanded="false" aria-controls="downloads">فایل دیگری لازم دارید؟</button>
+      <p class="note">دانلود مستقیم از GitHub Releases انجام می‌شود.</p>
+    </div>
+  </div>
+</header>
+
+<section id="downloads">
+  <div class="wrap">
+    <div class="sec-head">
+      <h2>همه فایل‌ها</h2>
+      <p>فایل مناسب دستگاه شما با برچسب «پیشنهادی» مشخص شده است.</p>
+    </div>
+    <div class="grid" id="grid"></div>
+    <p class="note" style="text-align:center;margin-top:20px">
+      نسخه ۳۲ بیتی ویندوز بدون Aether و Proton ساخته می‌شود. نسخه arm ۳۲ بیتی لینوکس موجود نیست.
+    </p>
+  </div>
+</section>
+
+<section class="dark" id="features">
+  <div class="wrap">
+    <div class="sec-head">
+      <h2 style="color:var(--dark-ink)">چرا X VPN؟</h2>
+      <p class="muted">نیازی به نصب جداگانه ابزارها نیست.</p>
+    </div>
+    <div class="features">
+      <div class="feature">
+        <div class="n">01</div>
+        <h3>حالت Auto</h3>
+        <p>Aether، Psiphon، Opera، VeePN، Firefox و Tor را همزمان اجرا می‌کند و از اولین مسیر موفق وصل می‌شود. اگر مسیر قطع شود، به مسیر بعدی می‌رود.</p>
+      </div>
+      <div class="feature">
+        <div class="n">02</div>
+        <h3>Tor داخلی</h3>
+        <p>Tor Expert Bundle با بریج‌های obfs4، webtunnel و snowflake، همراه با تست واقعی بریج‌ها.</p>
+      </div>
+      <div class="feature">
+        <div class="n">03</div>
+        <h3>کانفیگ دلخواه</h3>
+        <p>پشتیبانی از VLESS، VMess، Trojan، Shadowsocks، WireGuard و Hysteria2 از لینک، QR یا ساب‌اسکریپشن.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <span>X VPN · لایسنس MIT</span>
+    <span>
+      <a href="https://github.com/amirh00sain/x-vpn/releases/tag/v2.1.3" target="_blank" rel="noopener">یادداشت‌های انتشار</a>
+      &nbsp;·&nbsp;
+      <a href="https://github.com/amirh00sain/x-vpn" target="_blank" rel="noopener">سورس‌کد</a>
+    </span>
+  </div>
+</footer>
+
+<script>
+(function () {
+  var BASE = "https://github.com/amirh00sain/x-vpn/releases/download/v2.1.3/";
+
+  var FILES = {
+    win64_setup:    { file: "XVPN-setup.exe",            name: "ویندوز ۶۴ بیتی (نصب‌کننده)",  os: "ویندوز", arch: "۶۴ بیتی" },
+    win64_portable: { file: "XVPN-portable.exe",         name: "ویندوز ۶۴ بیتی (پرتابل)",     os: "ویندوز", arch: "۶۴ بیتی" },
+    win32_setup:    { file: "XVPN-win32-setup.exe",      name: "ویندوز ۳۲ بیتی (نصب‌کننده)",  os: "ویندوز", arch: "۳۲ بیتی" },
+    win32_portable: { file: "XVPN-win32-portable.exe",   name: "ویندوز ۳۲ بیتی (پرتابل)",     os: "ویندوز", arch: "۳۲ بیتی" },
+    lin_x64_app:    { file: "XVPN-x86_64.AppImage",      name: "لینوکس x86_64 (AppImage)",    os: "لینوکس", arch: "x86_64" },
+    lin_x64_deb:    { file: "XVPN-amd64.deb",            name: "لینوکس x86_64 (.deb)",        os: "لینوکس", arch: "x86_64" },
+    lin_arm_app:    { file: "XVPN-aarch64.AppImage",     name: "لینوکس arm64 (AppImage)",     os: "لینوکس", arch: "arm64" },
+    lin_arm_deb:    { file: "XVPN-arm64.deb",            name: "لینوکس arm64 (.deb)",         os: "لینوکس", arch: "arm64" },
+    apk_arm64:      { file: "XVPN-arm64-v8a.apk",        name: "اندروید arm64 (اکثر گوشی‌ها)", os: "اندروید", arch: "arm64-v8a" },
+    apk_arm32:      { file: "XVPN-armeabi-v7a.apk",      name: "اندروید arm32 (گوشی‌های قدیمی)", os: "اندروید", arch: "armeabi-v7a" },
+    apk_universal:  { file: "XVPN-universal.apk",        name: "اندروید همه معماری‌ها",       os: "اندروید", arch: "universal" }
+  };
+
+  var ORDER = ["win64_setup","win64_portable","win32_setup","win32_portable",
+               "lin_x64_app","lin_x64_deb","lin_arm_app","lin_arm_deb",
+               "apk_arm64","apk_arm32","apk_universal"];
+
+  var detectedEl = document.getElementById("detected");
+  var mainBtn    = document.getElementById("mainBtn");
+  var mainLabel  = document.getElementById("mainLabel");
+  var mainFile   = document.getElementById("mainFile");
+  var grid       = document.getElementById("grid");
+  var altToggle  = document.getElementById("altToggle");
+
+  function h(tag, attrs, text) {
+    var el = document.createElement(tag);
+    Object.keys(attrs || {}).forEach(function (k) { el.setAttribute(k, attrs[k]); });
+    if (text != null) el.textContent = text;
+    return el;
+  }
+
+  function fileUrl(key) { return BASE + FILES[key].file; }
+
+  // Build the full list (always visible below, so people can pick manually)
+  function renderGrid(recommendedKey) {
+    grid.innerHTML = "";
+    var groups = { "ویندوز": [], "لینوکس": [], "اندروید": [] };
+    ORDER.forEach(function (k) { groups[FILES[k].os].push(k); });
+    Object.keys(groups).forEach(function (os) {
+      var isRecGroup = recommendedKey && FILES[recommendedKey].os === os;
+      var card = h("div", { class: "card" + (isRecGroup ? " is-recommended" : "") });
+      card.appendChild(h("h3", null, os));
+      card.appendChild(h("p", { class: "arch" }, os === "ویندوز" ? "Windows 7 به بالا" : os === "لینوکس" ? "توزیع‌های رایج" : "Android 7.0 به بالا"));
+      var ul = h("ul");
+      groups[os].forEach(function (k) {
+        var li = h("li");
+        var a = h("a", { class: "file", href: fileUrl(k) });
+        var left = h("span", null, FILES[k].file);
+        a.appendChild(left);
+        var right = h("span", { class: "badge" }, k === recommendedKey ? "پیشنهادی" : FILES[k].arch);
+        a.appendChild(right);
+        li.appendChild(a);
+        ul.appendChild(li);
+      });
+      card.appendChild(ul);
+      grid.appendChild(card);
+    });
+  }
+
+  function setMain(key, osLabel) {
+    mainBtn.removeAttribute("aria-disabled");
+    mainBtn.href = fileUrl(key);
+    mainBtn.target = "_blank";
+    mainBtn.rel = "noopener";
+    mainLabel.textContent = "دانلود " + FILES[key].name;
+    mainFile.textContent = FILES[key].file;
+    detectedEl.innerHTML = "";
+    detectedEl.appendChild(document.createTextNode("دستگاه شما: "));
+    detectedEl.appendChild(h("strong", null, osLabel));
+  }
+
+  function setUnsupported(osLabel) {
+    mainBtn.setAttribute("aria-disabled", "true");
+    mainLabel.textContent = "نسخه‌ای برای " + osLabel + " منتشر نشده";
+    mainFile.textContent = "";
+    detectedEl.textContent = "این برنامه روی " + osLabel + " اجرا نمی‌شود. از ویندوز، لینوکس یا اندروید استفاده کنید.";
+  }
+
+  // Pick the right build from browser info
+  async function detect() {
+    var ua = navigator.userAgent || "";
+    var uad = navigator.userAgentData;
+    var platform = "";
+    var arch = "";
+    var bitness = "";
+
+    if (uad) {
+      platform = uad.platform || "";
+      try {
+        var hi = await uad.getHighEntropyValues(["architecture", "bitness"]);
+        arch = (hi.architecture || "").toLowerCase();
+        bitness = String(hi.bitness || "");
+      } catch (e) { /* fall through to UA sniffing */ }
+    }
+
+    var isAndroid = /android/i.test(ua) || /android/i.test(platform);
+    var isApple   = /iphone|ipad|ipod|macintosh|mac os/i.test(ua) || /macos/i.test(platform);
+    var isWindows = /windows/i.test(ua) || /windows/i.test(platform);
+    var isLinux   = !isAndroid && (/linux/i.test(ua) || /linux/i.test(platform));
+
+    if (isAndroid) {
+      var is32 = (arch.indexOf("arm") === 0 && bitness === "32") || /armv7|armeabi/i.test(ua);
+      var key = is32 ? "apk_arm32" : "apk_arm64";
+      setMain(key, "اندروید");
+      renderGrid(key);
+      return;
+    }
+
+    if (isApple) { setUnsupported("macOS / iOS"); renderGrid(null); return; }
+
+    if (isWindows) {
+      var win32 = (arch === "x86" && bitness === "32");
+      var wkey = win32 ? "win32_setup" : "win64_setup";
+      setMain(wkey, "ویندوز " + (win32 ? "۳۲" : "۶۴") + " بیتی");
+      renderGrid(wkey);
+      return;
+    }
+
+    if (isLinux) {
+      var isArm = arch.indexOf("arm") === 0 || /aarch64|arm64/i.test(ua);
+      var lkey = isArm ? "lin_arm_app" : "lin_x64_app";
+      setMain(lkey, "لینوکس " + (isArm ? "arm64" : "x86_64"));
+      renderGrid(lkey);
+      return;
+    }
+
+    // Unknown device: default to Windows 64-bit, let the user pick below
+    setMain("win64_setup", "دستگاه نامشخص");
+    detectedEl.appendChild(document.createTextNode(" — فایل مناسب را از لیست زیر انتخاب کنید."));
+    renderGrid(null);
+  }
+
+  altToggle.addEventListener("click", function () {
+    var open = document.getElementById("downloads").hasAttribute("data-open");
+    document.getElementById("downloads").toggleAttribute("data-open", !open);
+    altToggle.setAttribute("aria-expanded", String(!open));
+    document.getElementById("downloads").scrollIntoView({ behavior: "smooth" });
+  });
+
+  renderGrid(null);
+  detect();
+})();
+</script>
+</body>
+</html>
