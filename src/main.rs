@@ -422,6 +422,9 @@ fn main() {
     #[cfg(all(feature = "desktop", not(any(target_os = "android", target_os = "ios"))))]
     {
         use dioxus::desktop::{Config, LogicalSize, WindowBuilder, WindowCloseBehaviour};
+        // Sidebar platforms need a wider default window: the 236 px sidebar would leave only ~200 px for the
+        // content at the old 440 px default. Narrow windows still collapse the sidebar automatically (main.css).
+        let window_size = if SIDEBAR { LogicalSize::new(980.0, 760.0) } else { LogicalSize::new(440.0, 780.0) };
         dioxus::LaunchBuilder::desktop()
             .with_cfg(
                 // Closing the window hides it; the app keeps running in the tray (VPN on or off). Only without a
@@ -432,7 +435,7 @@ fn main() {
                         // Linux draws its own title bar (the white strip). The app has its own sidebar header that
                         // drags the window, so the native bar is turned off there. Windows keeps its native frame.
                         .with_decorations(!cfg!(target_os = "linux"))
-                        .with_inner_size(LogicalSize::new(440.0, 780.0))
+                        .with_inner_size(window_size)
                         .with_min_inner_size(LogicalSize::new(360.0, 600.0)),
                 ),
             )
