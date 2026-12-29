@@ -2911,6 +2911,7 @@ fn AdvancedBox() -> Element {
             }
             div { class: "accw", div { class: "accn",
                 div { class: "accb",
+                    PortBox {}
                     div { class: "grp", style: "margin-top:10px",
                         if TUN_OK {
                             Row { title: "TUN mode", sub: "Sends the traffic of the whole computer through the chosen engine (Tor, Opera, VeePN, Aether, Psiphon, Firefox, Custom...), not only apps that use the proxy. Asks for administrator rights. Applies on the next connect", on: p.tun,
@@ -2932,6 +2933,95 @@ fn AdvancedBox() -> Element {
                 }
             } }
         }
+    }
+}
+
+/// Settings -> Advanced -> Local proxy ports: preferred SOCKS5 and HTTP ports on 127.0.0.1.
+/// Applies on the next connect; occupied ports fall back to a free one.
+#[component]
+fn PortBox() -> Element {
+    let ctx: Ctx = use_context();
+    let prefs = ctx.prefs;
+    let mut socks = use_signal(|| prefs().socks_port.to_string());
+    let mut http = use_signal(|| prefs().http_port.to_string());
+    let mut err = use_signal(String::new);
+
+    // Keep the drafts in sync when the saved prefs change elsewhere (for example "Reset all settings").
+    use_effect(move || {
+        let p = prefs();
+        socks.set(p.socks_port.to_string());
+        http.set(p.http_port.to_string());
+    });
+
+    rsx! {
+        div { class: "grp ports rise", style: "--d:1",
+            div { class: "ports-head",
+                b { "Local proxy ports" }
+                small { "Applies on the next connect" }
+            }
+            div { class: "ports-row",
+                label { class: "port-f",
+                    span { "SOCKS5" }
+                    input { r#type: "number", min: "1", max: "65535", inputmode: "numeric", value: "{socks}",
+                        aria_label: "SOCKS5 port",
+                        oninput: move |e| {
+                            let v = e.value();
+                            socks.set(v.clone());
+                            commit_ports(prefs, err, v, http());
+                        },
+                        onblur: move |_| {
+                            if err().is_empty() { return; }
+                            let p = prefs();
+                            socks.set(p.socks_port.to_string());
+                            http.set(p.http_port.to_string());
+                            err.set(String::new());
+                        }
+                    }
+                }
+                label { class: "port-f",
+                    span { "HTTP" }
+                    input { r#type: "number", min: "1", max: "65535", inputmode: "numeric", value: "{http}",
+                        aria_label: "HTTP port",
+                        oninput: move |e| {
+                            let v = e.value();
+                            http.set(v.clone());
+                            commit_ports(prefs, err, socks(), v);
+                        },
+                        onblur: move |_| {
+                            if err().is_empty() { return; }
+                            let p = prefs();
+                            socks.set(p.socks_port.to_string());
+                            http.set(p.http_port.to_string());
+                            err.set(String::new());
+                        }
+                    }
+                }
+            }
+            if err().is_empty() {
+                small { class: "ports-hint", "127.0.0.1 · used by the local HTTP/SOCKS gateway and the system proxy. Pick two different free ports, e.g. 20808 and 20809." }
+            } else {
+                small { class: "ports-hint bad", "{err()}" }
+            }
+        }
+    }
+}
+
+fn commit_ports(mut prefs: Signal<Prefs>, mut err: Signal<String>, socks_raw: String, http_raw: String) {
+    let sp = socks_raw.trim().parse::<u16>().ok().filter(|v| *v > 0);
+    let hp = http_raw.trim().parse::<u16>().ok().filter(|v| *v > 0);
+    match (sp, hp) {
+        (Some(sp), Some(hp)) if sp == hp => err.set("SOCKS5 and HTTP ports must be different".into()),
+        (Some(sp), Some(hp)) => {
+            err.set(String::new());
+            if prefs().socks_port != sp || prefs().http_port != hp {
+                let mut n = prefs();
+                n.socks_port = sp;
+                n.http_port = hp;
+                prefs.set(n);
+                save(n);
+            }
+        }
+        _ => err.set("Ports must be between 1 and 65535".into()),
     }
 }
 

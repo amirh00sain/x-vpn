@@ -72,7 +72,7 @@ async fn live() {
 
     // the system proxy path: engine -> meter -> HTTP gateway
     let metered = crate::engine::meter::start(port).await.unwrap();
-    crate::engine::share::start(metered, false).await.unwrap();
+    crate::engine::share::start(metered, false, crate::engine::share::DEFAULT_HTTP_PORT, crate::engine::share::DEFAULT_SOCKS_PORT).await.unwrap();
     let http = crate::engine::share::info().unwrap().http;
     let mut c = tokio::net::TcpStream::connect(("127.0.0.1", http)).await.unwrap();
     c.write_all(b"GET http://cp.cloudflare.com/generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: close\r\n\r\n").await.unwrap();

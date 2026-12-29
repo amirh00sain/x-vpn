@@ -36,8 +36,9 @@ struct Gateway {
 static GW: tokio::sync::Mutex<Option<Gateway>> = tokio::sync::Mutex::const_new(None);
 static INFO: Mutex<Option<Info>> = Mutex::new(None);
 
-const PREF_HTTP: u16 = 10809;
-const PREF_SOCKS: u16 = 10808;
+/// Default local gateway ports. Chosen away from v2rayN's 10808/10809 so both apps can run side by side.
+pub const DEFAULT_HTTP_PORT: u16 = 20809;
+pub const DEFAULT_SOCKS_PORT: u16 = 20808;
 
 /// Sync snapshot for the UI (`None` while not connected).
 pub fn info() -> Option<Info> {
@@ -98,10 +99,11 @@ async fn listeners(engine: u16, lan: bool, http: u16, socks: u16, retries: u32) 
     Ok((hp, sp, vec![t1, t2]))
 }
 
-/// Starts (or restarts) the gateway in front of the engine's SOCKS port.
-pub async fn start(engine: u16, lan: bool) -> Result<Info, String> {
+/// Starts (or restarts) the gateway in front of the engine's SOCKS port, trying the user's preferred
+/// HTTP / SOCKS5 ports first and falling back to a free port when one is already taken.
+pub async fn start(engine: u16, lan: bool, http_port: u16, socks_port: u16) -> Result<Info, String> {
     stop().await;
-    let (http, socks, tasks) = listeners(engine, lan, PREF_HTTP, PREF_SOCKS, 1).await?;
+    let (http, socks, tasks) = listeners(engine, lan, http_port, socks_port, 1).await?;
     let g = Gateway { engine, http, socks, lan, tasks };
     publish(Some(&g));
     *GW.lock().await = Some(g);

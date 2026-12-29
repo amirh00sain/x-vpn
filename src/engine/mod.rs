@@ -398,6 +398,9 @@ pub struct Prefs {
     pub tor_fallback: bool,
     /// Settings -> Advanced -> Relay: carry all of the app's traffic through a relay on Railway / Vercel / Cloudflare.
     pub relay: relay::Mode,
+    /// Settings -> Advanced -> Local proxy ports: preferred SOCKS5 and HTTP gateway ports on 127.0.0.1.
+    pub socks_port: u16,
+    pub http_port: u16,
 }
 
 impl Default for Prefs {
@@ -414,14 +417,25 @@ impl Default for Prefs {
             log: false,
             tor_fallback: true,
             relay: relay::Mode::Mine,
+            socks_port: share::DEFAULT_SOCKS_PORT,
+            http_port: share::DEFAULT_HTTP_PORT,
         }
+    }
+}
+
+/// Returns usable distinct ports (both in 1..=65535), falling back to the defaults otherwise.
+fn sanitize_ports(socks: u16, http: u16) -> (u16, u16) {
+    if socks == 0 || http == 0 || socks == http {
+        (share::DEFAULT_SOCKS_PORT, share::DEFAULT_HTTP_PORT)
+    } else {
+        (socks, http)
     }
 }
 
 impl Prefs {
     pub fn encode(&self) -> String {
         format!(
-            "{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{}",
             self.tun as u8,
             self.bypass_ir as u8,
             self.auto_connect as u8,
@@ -432,14 +446,16 @@ impl Prefs {
             self.aether_proto.code(),
             self.log as u8,
             self.tor_fallback as u8,
-            self.relay.code()
+            self.relay.code(),
+            self.socks_port,
+            self.http_port
         )
     }
 
-    /// Accepts the old 3/5/6/7/8/9-field formats too (saved by earlier versions).
+    /// Accepts the old 3/5/6/7/8/9/10/11-field formats too (saved by earlier versions).
     pub fn decode(s: &str) -> Option<Self> {
         let v: Vec<&str> = s.trim().split(',').collect();
-        if !matches!(v.len(), 3 | 5 | 6 | 7 | 8 | 9 | 10 | 11) {
+        if !matches!(v.len(), 3 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 13) {
             return None;
         }
         let b = |x: &str| x == "1";
@@ -466,6 +482,11 @@ impl Prefs {
         if v.len() >= 11 {
             p.relay = relay::Mode::from_code(v[10]);
         }
+        if v.len() >= 13 {
+            p.socks_port = v[11].parse::<u16>().unwrap_or(share::DEFAULT_SOCKS_PORT);
+            p.http_port = v[12].parse::<u16>().unwrap_or(share::DEFAULT_HTTP_PORT);
+        }
+        (p.socks_port, p.http_port) = sanitize_ports(p.socks_port, p.http_port);
         // Android is always VpnService. Desktop keeps the saved TUN choice, but only on Windows and Linux, where
         // the elevated helper is shipped; everywhere else TUN stays off.
         p.tun = cfg!(target_os = "android") || (p.tun && cfg!(any(windows, target_os = "linux")));
@@ -1904,7 +1925,7 @@ mod imp {
         };
         match tun_android::start(fd, port) {
             Ok(h) => {
-                if let Err(e) = super::share::start(port, prefs.share_lan).await {
+                if let Err(e) = super::share::start(port, prefs.share_lan, prefs.http_port, prefs.socks_port).await {
                     h.stop().await;
                     let _ = jni_bridge::vpn_stop();
                     active.stop(false).await;
@@ -2144,7 +2165,7 @@ mod imp {
         };
         super::apply_ir(prefs.bypass_ir);
         // HTTP + SOCKS5 ports (optionally shared on the LAN) in front of the engine: the system proxy uses them.
-        let gw = match share::start(port, prefs.share_lan).await {
+        let gw = match share::start(port, prefs.share_lan, prefs.http_port, prefs.socks_port).await {
             Ok(i) => i,
             Err(e) => {
                 active.stop(false).await;
