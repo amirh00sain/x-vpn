@@ -80,7 +80,7 @@ Automatic mode tries the WireGuard transports on several servers and ports. As t
 ## Features
 
 - **Live status.** Exit IP (hidden until you tap the eye), download and upload speed, ping.
-- **Connection modes.** System proxy (Windows, GNOME, KDE), TUN for the whole system (Windows, Linux), Android `VpnService`.
+- **Connection modes.** Proxy only (local SOCKS5/HTTP, leaves the system proxy alone), system proxy (Windows, GNOME, KDE), TUN for the whole system (Windows, Linux), Android `VpnService`.
 - **Per-app routing on Android.** All apps, only the selected ones, or all except the selected ones.
 - **Checker tab.** IP, geolocation, speed, latency, leak and route checks, service reachability, and reachability from many countries through check-host.net. Also changes the system DNS on Windows and Linux.
 - **Scanner (optional).** Tests Tor bridges, WireGuard endpoints and MASQUE endpoints, then saves the fastest. A Manual entry lets you type your own.

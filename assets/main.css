@@ -385,6 +385,14 @@ button {transition:transform .5s var(--bounce),background-color .3s,opacity .3s}
 .ropt.on {background:rgba(var(--ov),.1)}.ropt.on .tick {opacity:1}
 .ropt:active {background:rgba(var(--ov),.16)}
 
+/* Settings -> Advanced -> Connection mode: segmented control + selected-mode hint */
+.cmode {margin-top:10px;padding:12px 14px 13px;overflow:visible}
+.cmode-head {display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+.cmode-head b {font-size:15px;font-weight:600}
+.cmode-head small {color:var(--mut);font-size:12px;white-space:nowrap}
+.cmode-seg {margin:10px 0 8px;width:100%;background:rgba(var(--ov),.05)}
+.cmode-hint {display:block;color:var(--mut);font-size:12.5px;line-height:1.4;min-height:35px}
+
 /* Install MITM CA: small capsule button, centered horizontally and vertically between the Type selector and the
    next card. The Type group already leaves 14px below it, so the box adds the same 14px below itself. */
 .cabox {display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;width:100%;box-sizing:border-box;padding:0 16px;margin:0 0 14px}

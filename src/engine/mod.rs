@@ -377,9 +377,57 @@ impl AetherProto {
     }
 }
 
+/// How a desktop connection reaches the rest of the computer.
+///   * `Proxy`: only the local SOCKS5 / HTTP gateway; the system proxy is left alone (apps opt in).
+///   * `System`: the gateway plus the OS-level system proxy (restored on disconnect).
+///   * `Tun`: the elevated whole-computer TUN tunnel (Windows / Linux).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ConnMode {
+    Proxy,
+    #[default]
+    System,
+    Tun,
+}
+
+impl ConnMode {
+    pub const ALL: [ConnMode; 3] = [ConnMode::Proxy, ConnMode::System, ConnMode::Tun];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ConnMode::Proxy => "Proxy only",
+            ConnMode::System => "System proxy",
+            ConnMode::Tun => "TUN mode",
+        }
+    }
+
+    pub fn blurb(self) -> &'static str {
+        match self {
+            ConnMode::Proxy => "Local SOCKS5 and HTTP ports only. Apps you configure use the VPN; your system proxy is left untouched.",
+            ConnMode::System => "Sets this computer's proxy to X VPN while connected, and restores your previous proxy on disconnect.",
+            ConnMode::Tun => "Routes the whole computer through X VPN. Needs administrator rights; TCP only.",
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            ConnMode::Proxy => "p",
+            ConnMode::System => "s",
+            ConnMode::Tun => "t",
+        }
+    }
+
+    fn from_code(s: &str) -> ConnMode {
+        match s {
+            "p" => ConnMode::Proxy,
+            "t" => ConnMode::Tun,
+            _ => ConnMode::System,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Prefs {
-    pub tun: bool,
+    pub mode: ConnMode,
     pub bypass_ir: bool,
     pub auto_connect: bool,
     pub kind: Kind,
@@ -403,7 +451,8 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
-            tun: cfg!(target_os = "android"), // Android can only do TUN (VpnService)
+            // Android can only do TUN (VpnService); desktop defaults to the system proxy.
+            mode: if cfg!(target_os = "android") { ConnMode::Tun } else { ConnMode::System },
             bypass_ir: true,
             auto_connect: false,
             kind: Kind::Tor,
@@ -421,8 +470,8 @@ impl Default for Prefs {
 impl Prefs {
     pub fn encode(&self) -> String {
         format!(
-            "{},{},{},{},{},{},{},{},{},{},{}",
-            self.tun as u8,
+            "{},{},{},{},{},{},{},{},{},{},{},{}",
+            (self.mode == ConnMode::Tun) as u8,
             self.bypass_ir as u8,
             self.auto_connect as u8,
             self.kind.code(),
@@ -432,18 +481,21 @@ impl Prefs {
             self.aether_proto.code(),
             self.log as u8,
             self.tor_fallback as u8,
-            self.relay.code()
+            self.relay.code(),
+            self.mode.code()
         )
     }
 
-    /// Accepts the old 3/5/6/7/8/9-field formats too (saved by earlier versions).
+    /// Accepts the old 3/5/6/7/8/9/10/11-field formats too (saved by earlier versions).
     pub fn decode(s: &str) -> Option<Self> {
         let v: Vec<&str> = s.trim().split(',').collect();
-        if !matches!(v.len(), 3 | 5 | 6 | 7 | 8 | 9 | 10 | 11) {
+        if !matches!(v.len(), 3 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12) {
             return None;
         }
         let b = |x: &str| x == "1";
-        let mut p = Self { tun: b(v[0]), bypass_ir: b(v[1]), auto_connect: b(v[2]), ..Self::default() };
+        // Old formats only had the TUN flag: off meant system proxy, on meant TUN.
+        let mode = if b(v[0]) { ConnMode::Tun } else { ConnMode::System };
+        let mut p = Self { mode, bypass_ir: b(v[1]), auto_connect: b(v[2]), ..Self::default() };
         if v.len() >= 5 {
             p.kind = Kind::from_code(v[3]);
             p.kill_switch = b(v[4]);
@@ -466,9 +518,18 @@ impl Prefs {
         if v.len() >= 11 {
             p.relay = relay::Mode::from_code(v[10]);
         }
+        if v.len() >= 12 {
+            p.mode = ConnMode::from_code(v[11]);
+        }
         // Android is always VpnService. Desktop keeps the saved TUN choice, but only on Windows and Linux, where
-        // the elevated helper is shipped; everywhere else TUN stays off.
-        p.tun = cfg!(target_os = "android") || (p.tun && cfg!(any(windows, target_os = "linux")));
+        // the elevated helper is shipped; everywhere else TUN falls back to the system proxy.
+        p.mode = if cfg!(target_os = "android") {
+            ConnMode::Tun
+        } else if p.mode == ConnMode::Tun && !cfg!(any(windows, target_os = "linux")) {
+            ConnMode::System
+        } else {
+            p.mode
+        };
         Some(p)
     }
 }
@@ -1618,7 +1679,7 @@ pub(crate) struct Launched {
 
 /// Starts one engine and proves traffic flows through it. Used by every connect and by Auto's parallel tests.
 async fn launch_engine(kind: Kind, prefs: Prefs, store: &store::Store, say: Say<'_>) -> Result<Launched, String> {
-    let tun_flag = prefs.tun && cfg!(not(target_os = "android"));
+    let tun_flag = prefs.mode == ConnMode::Tun && cfg!(not(target_os = "android"));
     match kind {
         Kind::Tor => {
             say("Preparing Tor…".into());
@@ -2014,7 +2075,7 @@ mod imp {
 // ---------------------------------------------------------------- Linux / Windows
 #[cfg(all(not(feature = "demo"), not(target_os = "android")))]
 mod imp {
-    use super::{moat, share, store::Store, sysproxy, tun, Active, Kind, Launched, Loc, Prefs, Say};
+    use super::{moat, share, store::Store, sysproxy, tun, Active, ConnMode, Kind, Launched, Loc, Prefs, Say};
     use std::sync::Mutex;
 
     static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
@@ -2041,7 +2102,7 @@ mod imp {
             super::launch_engine(prefs.kind, prefs, &store, say).await?
         };
         let Launched { kind, active, port, note, bridge, .. } = l;
-        if prefs.tun {
+        if prefs.mode == ConnMode::Tun {
             return finish_tun(Prefs { kind, ..prefs }, active, port, note, bridge, say).await;
         }
         finish(Prefs { kind, ..prefs }, active, port, note, &store).await
@@ -2151,6 +2212,20 @@ mod imp {
                 return Err(e);
             }
         };
+        // Proxy only: the local gateway is ready and the system proxy stays as the user left it.
+        if prefs.mode == ConnMode::Proxy {
+            *ACTIVE.lock().unwrap() = Some(active);
+            if tor_extras {
+                moat::spawn_refresh(port, store.moat_cache());
+                super::remote::spawn_refresh(port);
+            }
+            super::SOCKS.store(port, std::sync::atomic::Ordering::Relaxed);
+            super::LIVE_KIND.store(prefs.kind.code(), std::sync::atomic::Ordering::Relaxed);
+            return Ok(format!(
+                "{note} · Proxy ready: HTTP 127.0.0.1:{} · SOCKS5 127.0.0.1:{} (set it in your apps)",
+                gw.http, gw.socks
+            ));
+        }
         // The OS-level ".ir" exception is not used: it could not be switched off while connected. The meter splits `.ir`.
         match sysproxy::enable(gw.http, gw.socks, false, store).map(|r| format!("{note} · {r}")) {
             Ok(msg) => {

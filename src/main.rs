@@ -21,7 +21,7 @@ mod logo;
 mod platform;
 mod server;
 
-use engine::{AScan, AetherProto, AutoRow, AutoState, Kind, Prefs, Reg, Release, ScanBest, Status};
+use engine::{AScan, AetherProto, AutoRow, AutoState, ConnMode, Kind, Prefs, Reg, Release, ScanBest, Status};
 
 // The stylesheet is compiled into the executable. `asset!()` would put it in an `assets/` folder next to the
 // exe, and the portable exe / AppImage copy only the binary, which left the app completely unstyled.
@@ -141,6 +141,8 @@ const I_SLIDERS: &str = "M4 7h4M12 7h8M4 17h8M16 17h4M12 7a2 2 0 1 1-4 0 2 2 0 0
 const SIDEBAR: bool = cfg!(all(feature = "desktop", any(windows, target_os = "linux")));
 /// TUN mode (Settings -> Advanced) exists on Windows and Linux only.
 const TUN_OK: bool = cfg!(all(feature = "desktop", any(windows, target_os = "linux")));
+/// Desktop chooses between proxy only, system proxy and TUN; Android is always VpnService TUN.
+const CONN_MODE_OK: bool = !cfg!(target_os = "android");
 const I_LOG: &str = "M20 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm0 14H4V8h16v10zm-2-1h-6v-2h6v2zM7.5 17l-1.41-1.41L8.67 13l-2.58-2.59L7.5 9l4 4-4 4z";
 const I_MORE: &str = "M12 5.5v.01M12 12v.01M12 18.5v.01";
 const I_PEN: &str = "M4 20h4L18.5 9.5a2.1 2.1 0 0 0-3-3L5 17zM14 7.5l3 3";
@@ -2911,11 +2913,8 @@ fn AdvancedBox() -> Element {
             }
             div { class: "accw", div { class: "accn",
                 div { class: "accb",
+                    if CONN_MODE_OK { ConnModePicker {} }
                     div { class: "grp", style: "margin-top:10px",
-                        if TUN_OK {
-                            Row { title: "TUN mode", sub: "Sends the traffic of the whole computer through the chosen engine (Tor, Opera, VeePN, Aether, Psiphon, Firefox, Custom...), not only apps that use the proxy. Asks for administrator rights. Applies on the next connect", on: p.tun,
-                                onclick: move |_| { let mut n = prefs(); n.tun = !n.tun; prefs.set(n); save(n); } }
-                        }
                         Row { title: "Bypass .ir sites", sub: "Iranian websites connect directly, not through the VPN. Same switch as Checker → Rules; applies at once", on: p.bypass_ir,
                             onclick: move |_| { let mut n = prefs(); n.bypass_ir = !n.bypass_ir; prefs.set(n); save(n); engine::apply_ir(n.bypass_ir); } }
                         Row { title: "Connect via Tor", sub: "If Opera, VeePN, Firefox or Psiphon can't connect directly, start Tor to reach them (Psiphon then runs through Tor)", on: p.tor_fallback,
@@ -2931,6 +2930,42 @@ fn AdvancedBox() -> Element {
                     }
                 }
             } }
+        }
+    }
+}
+
+/// Settings -> Advanced -> Connection mode: a three-way segmented control (Proxy only / System proxy / TUN mode)
+/// with a one-line explanation of the selected mode underneath. Applies on the next connect.
+#[component]
+fn ConnModePicker() -> Element {
+    let ctx: Ctx = use_context();
+    let mut prefs = ctx.prefs;
+    let cur = prefs().mode;
+    let modes: Vec<ConnMode> = ConnMode::ALL.into_iter().filter(|m| *m != ConnMode::Tun || TUN_OK).collect();
+    rsx! {
+        div { class: "grp cmode rise", style: "--d:1",
+            div { class: "cmode-head",
+                b { "Connection mode" }
+                small { "Applies on the next connect" }
+            }
+            div { class: "amode cmode-seg", role: "radiogroup", aria_label: "Connection mode",
+                for m in modes {
+                    button { key: "{m.name()}", r#type: "button", role: "radio",
+                        class: if cur == m { "on" } else { "" },
+                        aria_checked: if cur == m { "true" } else { "false" },
+                        onclick: move |_| {
+                            if prefs().mode != m {
+                                let mut n = prefs();
+                                n.mode = m;
+                                prefs.set(n);
+                                save(n);
+                            }
+                        },
+                        "{m.name()}"
+                    }
+                }
+            }
+            small { class: "cmode-hint", "{cur.blurb()}" }
         }
     }
 }
